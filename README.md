@@ -16,7 +16,7 @@ More scenes can be added locally or served over the LAN; see below.
 
 1. **Install the app.** Grab the APK from [Releases](../../releases) and sideload it with
    `adb install -r pinchdrop.apk` or SideQuest.
-2. **Start the library.** On the PC, open `start.bat` (Windows) or run
+2. **Start the library.** On the PC, run `start.bat` (Windows) or
    `./start.sh` (macOS/Linux). The first run creates `library/.venv`, installs the
    converters, fetches Apple **ML-SHARP** into `vendor/ml-sharp`, and opens the upload
    page. Later runs only start the server.
