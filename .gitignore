@@ -1,0 +1,44 @@
+# Unity generated data
+unity/Project/Library/
+unity/Project/Temp/
+unity/Project/Logs/
+unity/Project/obj/
+unity/Project/Build/
+unity/Project/UserSettings/
+unity/Project/MemoryCaptures/
+unity/Project/Recordings/
+unity/Project/.utmp/
+unity/Project/Assets/Scenes/
+*.csproj
+*.sln
+*.user
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+
+# License/machine files
+*.alf
+*.ulf
+
+# Local build and scene outputs
+out/
+library/
+target/
+vendor/
+*.apk
+*.aab
+*.log
+
+# Keep only the two bundled test scenes under version control.
+# Add more scenes for local builds; they stay untracked unless explicitly added.
+unity/Project/Assets/StreamingAssets/scenes/*
+!unity/Project/Assets/StreamingAssets/scenes/autumn.*
+!unity/Project/Assets/StreamingAssets/scenes/snow.*
+
+# Python
+__pycache__/
+*.pyc

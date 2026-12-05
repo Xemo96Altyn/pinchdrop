@@ -1,0 +1,14 @@
+{
+  "name": "com.pinchdrop.quest",
+  "displayName": "PinchDrop for Quest",
+  "version": "0.1.0",
+  "unity": "6000.0",
+  "description": "Pinch a photo off a virtual surface and open your hand to stand inside a Gaussian-splat scene. Quest 3S / PCVR port of PinchDrop (visionOS) without Apple runtime dependencies.",
+  "keywords": ["xr", "gaussian-splatting", "openxr", "quest"],
+  "author": { "name": "PinchDrop port" },
+  "dependencies": {
+    "com.unity.xr.hands": "1.5.0",
+    "com.unity.xr.openxr": "1.14.0"
+  },
+  "samples": []
+}

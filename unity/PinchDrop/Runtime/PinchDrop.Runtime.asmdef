@@ -1,0 +1,20 @@
+{
+    "name": "PinchDrop.Runtime",
+    "rootNamespace": "PinchDrop.Quest",
+    "references": [
+        "PinchDrop.Core",
+        "Unity.XR.Hands",
+        "Unity.XR.CompositionLayers",
+        "Unity.XR.MetaOpenXR",
+        "UnityEngine.UI"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

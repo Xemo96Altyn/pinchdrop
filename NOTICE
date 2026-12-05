@@ -1,0 +1,14 @@
+Required Notice: Copyright 2026 希彼赫 (XBH). PinchDrop original software.
+
+This repository is a noncommercial Meta Quest port of PinchDrop. The original code and
+documentation are provided under PolyForm Noncommercial 1.0.0. Other commercial uses of
+the original work require a separate agreement with the author.
+
+The two bundled photographic works (Beijing · Ginkgo and Irkutsk · Pink Snow at Night)
+and their paired scenes are supplied for noncommercial use with PinchDrop. For separate
+reuse or commercial use, contact 希彼赫 (XBH).
+
+Third-party components keep their own terms. Apple's ML-SHARP pretrained weights are
+separately licensed for noncommercial scientific research, which excludes product
+development; no ML-SHARP code or weights are included here. The bundled fonts are
+distributed under the SIL Open Font License.

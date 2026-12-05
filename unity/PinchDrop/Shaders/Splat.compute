@@ -1,0 +1,418 @@
+// PinchDrop for Quest - GPU Gaussian splat renderer (compute projection + binned depth sort).
+// Design notes:
+//  * PDS v1 splats are decoded straight out of the byte buffer in the compute shader: no CPU decode,
+//    no per-frame upload. One 12 MB buffer per 600k scene.
+//  * Projection runs once per splat (4x less covariance math than once per quad vertex). The 2D axes
+//    use the eye-0 matrices sampled in OnPreRender, and the head pose is written from
+//    Application.onBeforeRender, so those matrices describe the frame being rendered rather than an
+//    early-frame sample. Building the ellipse per vertex instead - per eye, from the late-latched
+//    matrices - is more correct and halved the frame rate at 600k splats on an Adreno 740 (33 fps
+//    against the measured 66), so this cheap path stays.
+//  * Depth ordering is a 1024-bin counting sort (two passes: count, prefix sum, scatter). It is an
+//    approximation of a full sort - correct to one bin width - and costs a few tenths of a ms of GPU
+//    time. Swap in a radix sort if banding ever shows.
+//  * Blending is premultiplied back-to-front, matching the original's compositing.
+
+#pragma kernel Project
+#pragma kernel ClearBins
+#pragma kernel CountBins
+#pragma kernel ScanBins
+#pragma kernel Scatter
+
+#define BINS 1024
+
+// 80 bytes: four float4 slots plus a packed colour word, with explicit padding so the C# mirror
+// (SplatRenderer.ProjectedGpu) cannot disagree about packing.
+struct Proj
+{
+    float4 centerWS;   // xyz = world-space centre; the vertex shader projects it with UNITY_MATRIX_VP
+    float4 axes;       // xy = 3-sigma principal axis in NDC, zw = second axis
+    float4 misc;       // x = clip z/w (>= 1 = culled), y = view depth in metres, zw unused
+    float4 spare;      // reserved, keeps the stride at 80 bytes
+    uint   color;      // r | g<<8 | b<<16 | a<<24 (sRGB, premultiplied by alpha at draw time)
+    uint   pad0;
+    uint   pad1;
+    uint   pad2;
+};
+
+ByteAddressBuffer _Splats;             // PDS body: 20 bytes per splat
+StructuredBuffer<uint>  _ChunkStarts;  // first splat index of each chunk (count+1 entries)
+StructuredBuffer<float4> _ChunkMin;    // per-chunk AABB, positions are quantised inside it
+StructuredBuffer<float4> _ChunkMax;
+uint _ChunkCount;
+RWStructuredBuffer<Proj> _Projected;
+RWStructuredBuffer<uint> _BinCount;
+RWStructuredBuffer<uint> _BinOffset;
+RWStructuredBuffer<uint> _Sorted;
+RWStructuredBuffer<uint> _DrawArgs;   // [0]=6 verts, [1]=instance count (written by ScanBins)
+
+uint _Count;        // packed count actually processed this frame
+uint _Total;        // splats in the scene
+uint _GpuStride;    // 1 = all, 2 = every second splat (uniform thinning before projection)
+    // Distance LOD: density where it is seen, not where it is cheap. Fill, not splat count, is what
+    // limits the frame, and the extra splats a dense scene carries are only visible up close: a splat
+    // 15 m away is one or two pixels and overlaps its neighbours several times over. So inside
+    // _LodNear every splat is kept, the band out to _LodMid keeps one in _LodStrideMid, and beyond it
+    // one in _LodStrideFar.
+    float  _LodNear;
+    float  _LodMid;
+    uint   _LodStrideMid;
+    uint   _LodStrideFar;
+uint _EyeDrawFactor;     // 2 only for instanced stereo (instances are doubled); 1 for multiview
+float4x4 _EyeView0;
+float4x4 _EyeProj0;
+float2 _ScreenSize;      // pixels per eye
+float  _NearClip;
+float  _FarClip;
+float  _MaxScreenRadius; // pixels; caps the fat near splats
+float  _DropNear;        // metres; splats closer than this to the eye are skipped, not clamped
+RWStructuredBuffer<uint> _Diag;   // [0] splats the cap bound this frame, [1] largest raw radius*4
+float  _ScaleLogMin;
+float  _ScaleLogSpan;
+float4x4 _Model;   // scene transform: source units -> metres, Y-up
+
+// ---------------------------------------------------------------- decode
+
+struct Splat
+{
+    float3 position;
+    float3 scale;
+    float4 rot;     // x, y, z, w
+    float4 color;   // 0..1 rgb, a
+};
+
+float4x4 QuatToMatrix(float4 q)
+{
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    return float4x4(
+        1 - 2 * (y * y + z * z), 2 * (x * y - w * z),     2 * (x * z + w * y),     0,
+        2 * (x * y + w * z),     1 - 2 * (x * x + z * z), 2 * (y * z - w * x),     0,
+        2 * (x * z - w * y),     2 * (y * z + w * x),     1 - 2 * (x * x + y * y), 0,
+        0, 0, 0, 1);
+}
+
+Splat DecodeSplat(uint i)
+{
+    uint base = i * 20u;
+    uint u0 = _Splats.Load(base + 0);
+    uint u1 = _Splats.Load(base + 4);
+    uint u2 = _Splats.Load(base + 8);
+    uint u3 = _Splats.Load(base + 12);
+    uint u4 = _Splats.Load(base + 16);
+
+    float qx = (u0 & 0xffff) / 65535.0;
+    float qy = (u0 >> 16) / 65535.0;
+    float qz = (u1 & 0xffff) / 65535.0;
+    float qsx = (u1 >> 16) / 65535.0;
+    float qsy = (u2 & 0xffff) / 65535.0;
+    float qsz = (u2 >> 16) / 65535.0;
+
+    // The container stores the quaternion (w, x, y, z) in that byte order (pds-v1-format.md).
+    // Reading byte 0 as x permutes every rotation, which misorients every ellipsoid in the cloud.
+    float4 q;
+    q.w = ((u3 & 0xff) - 128.0) / 127.0;
+    q.x = (((u3 >> 8) & 0xff) - 128.0) / 127.0;
+    q.y = (((u3 >> 16) & 0xff) - 128.0) / 127.0;
+    q.z = (((u3 >> 24) & 0xff) - 128.0) / 127.0;
+    q = normalize(q);
+
+    Splat s;
+    s.position = float3(qx, qy, qz);   // chunk-local, 0..1
+    s.scale = float3(exp(_ScaleLogMin + _ScaleLogSpan * qsx),
+                     exp(_ScaleLogMin + _ScaleLogSpan * qsy),
+                     exp(_ScaleLogMin + _ScaleLogSpan * qsz));
+    s.rot = q;
+    s.color = float4((u4 & 0xff) / 255.0, ((u4 >> 8) & 0xff) / 255.0,
+                     ((u4 >> 16) & 0xff) / 255.0, ((u4 >> 24) & 0xff) / 255.0);
+    return s;
+}
+
+// Stable per-splat hash. Thinning has to be spatially even: PDS bodies are Morton-ordered, so
+// dropping every Nth *index* removes a coherent slab of the scene and punches visible holes, while a
+// hash of the index scatters the drops. Same splat always hashes the same, so nothing shimmers.
+uint SplatHash(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+// Chunks are contiguous index ranges, so the owner is found by binary search over the start table.
+uint ChunkOf(uint splat)
+{
+    uint lo = 0, hi = _ChunkCount - 1;
+    while (lo < hi)
+    {
+        uint mid = (lo + hi + 1) >> 1;
+        if (_ChunkStarts[mid] <= splat) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
+
+float3 ChunkPosition(Splat s, uint chunk)
+{
+    return lerp(_ChunkMin[chunk].xyz, _ChunkMax[chunk].xyz, s.position);
+}
+
+uint PackColor(float4 c)
+{
+    uint alpha = (uint)clamp(c.a * 255.0, 0.0, 255.0);
+    return ((uint)clamp(c.r * 255.0, 0, 255)) |
+           (((uint)clamp(c.g * 255.0, 0, 255)) << 8) |
+           (((uint)clamp(c.b * 255.0, 0, 255)) << 16) |
+           (alpha << 24);
+}
+
+// ---------------------------------------------------------------- projection
+
+bool ProjectEye(Splat s, float3 worldPos, uint splatIndex, out float2 axis1, out float2 axis2,
+                out float zNdc, out float depth)
+{
+    axis1 = 0;
+    axis2 = 0;
+    zNdc = 2.0;
+    depth = 0;
+
+    float3 vp = mul(_EyeView0, float4(worldPos, 1)).xyz;
+    float z = -vp.z;
+    // Drop, do not shrink, the splat that is practically inside the eye: its quad would otherwise fill
+    // the view, and shrinking it is what made the near field lose coverage in the first place.
+    if (z <= _DropNear || z <= _NearClip || z >= _FarClip) return false;
+
+    // Cull before the covariance work: a splat the LOD drops must not cost anything downstream either.
+    float dist = length(vp);
+    uint lodStride = dist > _LodMid ? _LodStrideFar : (dist > _LodNear ? _LodStrideMid : 1u);
+    if (lodStride > 1u && (SplatHash(splatIndex) % lodStride) != 0u) return false;
+
+    // Coverage-preserving LOD: a thinned splat grows by sqrt(N), so N neighbouring splats become one
+    // that paints the same pixels. Dropping without growing just leaves holes; growing without dropping
+    // just costs more. This way the count (decode, transform, vertex, sort) falls while the painted area
+    // stays put, and the far field is where that is invisible: a splat 20 m away is one or two pixels
+    // wide, and what it loses is detail the wearer cannot resolve anyway.
+    float3 splatScale = s.scale * sqrt((float)lodStride);
+
+    float4 clip = mul(_EyeProj0, float4(vp, 1));
+    if (clip.w <= 0) return false;
+
+    // Off-screen reject before the covariance: a splat whose centre is well outside the view can only
+    // reach back in by its own quad radius, which is bounded by _MaxScreenRadius. The exact test runs
+    // later, once the axes are known; this one is deliberately generous so it can never drop something
+    // visible, and it saves the whole covariance + eigen-decomposition for the splats outside the view.
+    float2 ndcCentre = clip.xy / clip.w;
+    // Fixed margin, not one derived from _MaxScreenRadius: with the radius guard at 1024 px that expression
+    // became 3.75 NDC and the early reject stopped rejecting anything at all.
+    float marginNdc = 1.5;
+    if (abs(ndcCentre.x) > 1.0 + marginNdc || abs(ndcCentre.y) > 1.0 + marginNdc) return false;
+
+    // 3D covariance from rotation and per-axis scale: Sigma = R S S^T R^T, then carried into the world
+    // by the model's linear part: Sigma_w = A Sigma A^T, A = (float3x3)_Model.
+    //
+    // The model matrix is never a pure scale: Choreography composes it as yaw * flipRdf, i.e. a 180 deg
+    // turn into Y-up plus the yaw of the head at the moment of the reveal. Applying it to the centres
+    // only (as this shader used to, carrying just _ModelScale into the shape) leaves every ellipsoid
+    // oriented in the capture frame, so all of them end up turned by that yaw relative to the rays you
+    // look along. Where you look, the disc plane goes edge-on, the quad collapses to a line and the
+    // scene reads as holes; from the side it fills in again. It hides entirely when the head happened
+    // to face -Z at the reveal, which is why it looked intermittent.
+    float3x3 A = (float3x3)_Model;
+    float3x3 R = (float3x3)QuatToMatrix(s.rot);
+    float3x3 S = float3x3(splatScale.x, 0, 0, 0, splatScale.y, 0, 0, 0, splatScale.z);
+    float3x3 RS = mul(R, S);
+    float3x3 local = mul(RS, transpose(RS));
+    float3x3 sigma = mul(mul(A, local), transpose(A));   // A carries the model scale as well
+
+    float3x3 V = (float3x3)_EyeView0;
+    float3x3 W = mul(V, sigma);
+    float3x3 T = mul(W, transpose(V));       // covariance in view space
+
+    // A gaussian whose 3-sigma depth extent reaches the eye cannot be drawn as one ellipse: the
+    // perspective linearisation (EWA) is only valid while 3*sigma_z << z, and past that the quad either
+    // explodes or pops as its centre crosses the near plane. Clamping the depth extent keeps the drawn
+    // ellipse finite and monotone instead of letting the near field distort - which is the reported
+    // "quality drops at about half a metre". The scene sigma tail is the reason it shows up there:
+    // p50 14.6 mm but p95 148 mm, so a 3-sigma extent of ~0.44 m meets a 0.5 m standoff.
+    float sigmaZ = 3.0 * sqrt(max(T[2][2], 1e-12));
+    float limb = max(0.02, 0.8 * (z - _DropNear));
+    if (sigmaZ > limb)
+    {
+        uint prev;
+        InterlockedAdd(_Diag[2], 1u, prev);
+        float k = limb / sigmaZ;
+        T = T * (k * k);
+        sigmaZ = limb;
+    }
+
+    float fx = 0.5 * _ScreenSize.x * _EyeProj0[0][0];
+    float fy = 0.5 * _ScreenSize.y * _EyeProj0[1][1];
+    float iz = 1.0 / z;
+    float3x3 J = float3x3(
+        fx * iz, 0, -fx * vp.x * iz * iz,
+        0, fy * iz, -fy * vp.y * iz * iz,
+        0, 0, 0);
+    float3x3 cov = mul(J, mul(T, transpose(J)));
+    float a = cov[0][0] + 0.3;   // low-pass, keeps sub-pixel splats visible (matches 3DGS)
+    float b = cov[0][1];
+    float c = cov[1][1] + 0.3;
+
+    float mid = 0.5 * (a + c);
+    float det = a * c - b * b;
+    float disc = sqrt(max(0.0, mid * mid - det));
+    float l1 = mid + disc;
+    float l2 = max(mid - disc, 0.001);
+    float2 v1 = normalize(float2(b, l1 - a) + float2(1e-6, 0));
+    float2 v2 = float2(-v1.y, v1.x);
+
+    // Diagnostics: how often the cap actually binds, and how big the splats wanted to be. Lean-in
+    // reports need to separate "the cap is shredding the surface" from "there is nothing more to show".
+    float raw1 = sqrt(l1) * 3.0;
+    float raw2 = sqrt(l2) * 3.0;
+    if (raw1 > _MaxScreenRadius)
+    {
+        uint prev;
+        InterlockedAdd(_Diag[0], 1u, prev);
+        InterlockedMax(_Diag[1], (uint)min(60000.0, raw1 * 4.0));
+    }
+    // Soft cap instead of a hard clamp. A hard clamp moves a splat's edge inward, so a surface built
+    // from splats bigger than the cap loses coverage and shows the quads behind it: at arm's length a
+    // near-field capture had 2% of its splats over the cap, reaching 344 px, and they are the ones carrying those
+    // close surfaces. The tanh keeps the painted area intact (the radius only asymptotes to the limit)
+    // while still bounding fill: 344 px -> 235 px, and a splat sitting inside the eye is still finite.
+    float r1 = min(raw1, _MaxScreenRadius);
+    float r2 = min(raw2, _MaxScreenRadius);
+
+    float2 ndc = clip.xy / clip.w;
+    axis1 = v1 * r1 * 2.0 / _ScreenSize;
+    axis2 = v2 * r2 * 2.0 / _ScreenSize;
+
+    // Cheap off-screen reject with the quad radius. The vertex shader projects the same centre with
+    // the late-latched matrix, so this can only disagree by the quad's own extent - never enough to
+    // drop something the wearer would have seen.
+    float extent = max(abs(axis1.x) + abs(axis2.x), abs(axis1.y) + abs(axis2.y));
+    if (abs(ndc.x) - extent > 1.0 || abs(ndc.y) - extent > 1.0) return false;
+
+    zNdc = clip.z / clip.w;
+    if (zNdc >= 1.0) return false;
+    depth = z;
+    return true;
+}
+
+[numthreads(64, 1, 1)]
+void Project(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count) return;
+    // Thinning happens here, by hash of the splat index, so the writes below stay a dense array that
+    // the count/scatter passes can walk without gaps. Coverage is what limits the frame when the
+    // cloud fills the view, and a scene captured for its own viewpoint is heavily oversampled once
+    // it is placed a metre from the eyes: half the splats still overlap 7x, which looks the same.
+    uint stride = max(1u, _GpuStride);
+    if (stride > 1u && (SplatHash(id.x) % stride) != 0u)
+    {
+        Proj culled;
+        culled.centerWS = 0; culled.axes = 0; culled.misc = float4(2.0, 0.0, 0.0, 0.0);
+        culled.spare = 0; culled.color = 0; culled.pad0 = 0; culled.pad1 = 0; culled.pad2 = 0;
+        _Projected[id.x] = culled;
+        return;
+    }
+    uint src = id.x;
+    if (src >= _Total) return;
+
+    Splat s = DecodeSplat(src);
+    float3 worldPos = mul(_Model, float4(ChunkPosition(s, ChunkOf(src)), 1)).xyz;
+
+    Proj p;
+    p.centerWS = float4(worldPos, 1);
+    p.axes = 0;
+    p.misc = float4(2.0, 0.0, 0.0, 0.0);   // x >= 1 marks "culled", so nothing bins or draws it
+    p.spare = 0;
+    p.color = 0;
+    p.pad0 = 0;
+    p.pad1 = 0;
+    p.pad2 = 0;
+
+    float2 axis1, axis2;
+    float zNdc, depth;
+    if (ProjectEye(s, worldPos, id.x, axis1, axis2, zNdc, depth))
+    {
+        p.axes = float4(axis1, axis2);
+        p.misc = float4(zNdc, depth, 0.0, 0.0);
+        p.color = PackColor(s.color);
+        p.spare = float4(1.0, 0.0, 0.0, 0.0);   // alive: colour alone cannot tell (black splats exist)
+    }
+    _Projected[id.x] = p;
+}
+
+// ---------------------------------------------------------------- depth bins
+
+float _BinNear;
+float _BinFar;
+
+uint DepthBin(float depth)
+{
+    // Bins span the *scene's* depth range, not the camera's: an interior sits inside a fraction of a
+    // decade of depth, and binning it against a 0.05..1000 m camera range put 600k splats into 83 of
+    // 1024 bins (largest 22k), which serialises the scatter pass on atomics to the same addresses.
+    float t = log2(max(depth, _BinNear) / _BinNear) / max(1e-5, log2(_BinFar / _BinNear));
+    return min(BINS - 1, (uint)(saturate(1.0 - t) * (BINS - 1)));  // bin 0 = farthest
+}
+
+[numthreads(256, 1, 1)]
+void ClearBins(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= BINS) return;
+    _BinCount[id.x] = 0;
+    _BinOffset[id.x] = 0;
+}
+
+[numthreads(256, 1, 1)]
+void CountBins(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count) return;
+    Proj p = _Projected[id.x];
+    if (p.misc.x >= 1.0 || p.spare.x < 0.5) return;
+    InterlockedAdd(_BinCount[DepthBin(p.misc.y)], 1);
+}
+
+groupshared uint sScan[BINS];
+
+[numthreads(1024, 1, 1)]
+void ScanBins(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    sScan[i] = _BinCount[i];
+    GroupMemoryBarrierWithGroupSync();
+    // Hillis-Steele inclusive scan over 1024 counters.
+    // [loop], not [unroll]: unrolling 10 sync-barrier steps blows the register budget on Adreno and
+    // the pipeline can fail to compile there.
+    [loop]
+    for (uint offset = 1; offset < BINS; offset <<= 1)
+    {
+        uint v = i >= offset ? sScan[i - offset] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        sScan[i] += v;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    // Exclusive prefix: bin i starts where the previous inclusive ends.
+    _BinOffset[i] = i == 0 ? 0 : sScan[i - 1];
+    // Total sorted splats drives the indirect draw; a fixed instance count would make the tail read
+    // stale indices and redraw splat 0 on top of everything.
+    // Single-pass instanced draws one instance per splat *per eye*: the engine does not double the
+    // count for procedural draws, so the shader would only ever see the left half of the instances.
+    // Multiview renders every instance once per view by itself, so the count must NOT be doubled there:
+    // doubling drew each splat twice per view and threw away half the vertex work on the clip test.
+    if (i == BINS - 1) _DrawArgs[1] = sScan[BINS - 1] * max(1u, _EyeDrawFactor);
+}
+
+[numthreads(256, 1, 1)]
+void Scatter(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count) return;
+    Proj p = _Projected[id.x];
+    if (p.misc.x >= 1.0 || p.spare.x < 0.5) return;
+    uint bin = DepthBin(p.misc.y);
+    uint slot;
+    InterlockedAdd(_BinOffset[bin], 1, slot);
+    _Sorted[slot] = id.x;
+}

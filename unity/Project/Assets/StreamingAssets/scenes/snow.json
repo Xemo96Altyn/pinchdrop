@@ -1,0 +1,28 @@
+{
+  "format": "pds",
+  "version": 1,
+  "id": "snow",
+  "title": "\u4f0a\u5c14\u5e93\u8328\u514b \u00b7 \u7c89\u8272\u96ea\u591c",
+  "titleEN": "Irkutsk \u00b7 Pink Snow at Night",
+  "photo": "snow.jpg",
+  "chunk_size": 65536,
+  "source_splats": 600000,
+  "splats": 600000,
+  "transform": {
+    "scale": 1.0,
+    "yawDeg": 0.0,
+    "translation": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "reveal": {
+    "distance": 0.36,
+    "scale": 0.86,
+    "seconds": 1.95
+  },
+  "benchmark": {
+    "defaultBudget": 600000
+  }
+}

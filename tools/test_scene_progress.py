@@ -1,0 +1,183 @@
+"""Run with: python -m unittest discover -s tools -p 'test_*.py'."""
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import library_server as server
+import scene_progress as progress
+
+
+class ProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.history = patch.dict(progress._TIMINGS, clear=True)
+        self.history.start()
+        self.addCleanup(self.history.stop)
+
+    def test_estimates_follow_stages_and_learn_completed_times(self):
+        output = io.StringIO()
+        with patch.object(progress.time, "monotonic", return_value=100) as clock:
+            reporter = progress.SceneProgress("one", "First scene")
+            with contextlib.redirect_stdout(output):
+                reporter.start()
+                clock.return_value = 102
+                reporter.stage("Predicting 3D scene")
+                clock.return_value = 162
+                reporter.stage("Converting splats")
+                clock.return_value = 172
+                reporter.stage("Building scene")
+                clock.return_value = 177
+                reporter.stage("Finalizing scene")
+                clock.return_value = 179
+                reporter.finish(True)
+        text = output.getvalue()
+        self.assertIn("ETA ~", text)
+        for stage, _ in progress.DEFAULT_STAGES:
+            self.assertIn(stage, text)
+        self.assertIn("[####################] 100% | done", text)
+        self.assertIn("elapsed 1m 19s", text)
+        next_run = progress.SceneProgress("two", "Next scene")
+        self.assertEqual(dict(next_run.stages)["Predicting 3D scene"], 60)
+        self.assertFalse(reporter.thread.is_alive())
+
+    def test_overrun_stays_incomplete_and_failed_timings_are_not_learned(self):
+        output = io.StringIO()
+        with patch.object(progress.time, "monotonic", return_value=100) as clock:
+            reporter = progress.SceneProgress("slow", "Slow\nscene", custom=True)
+            with contextlib.redirect_stdout(output):
+                reporter.start()
+                reporter.stage("Custom pipeline")
+                clock.return_value = 500
+                reporter._emit()
+                reporter.finish(False, "trainer failed")
+        text = output.getvalue()
+        self.assertIn("ETA unknown (estimate exceeded)", text)
+        self.assertIn("FAILED | trainer failed", text)
+        self.assertNotIn("100%", text)
+        self.assertNotIn("ETA ~0s", text)
+        self.assertNotIn("Custom pipeline", progress._TIMINGS)
+        self.assertTrue(all("[scene slow | Slow scene]" in line for line in text.splitlines()))
+        self.assertFalse(reporter.thread.is_alive())
+
+
+class WorkerProgressTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        (self.root / "scenes").mkdir()
+        (self.root / "uploads").mkdir()
+        opts = argparse.Namespace(pipeline="", sharp_dir="", sharp_pythonpath="",
+                                  tools_dir=str(Path(__file__).parent), max_splats=100,
+                                  reveal_scale=0.86, mirror_x=True)
+        for context in (patch.object(server, "LIB", root.name, create=True),
+                        patch.object(server, "OPTS", opts, create=True),
+                        patch.object(server, "JOBS", {}), patch.object(server, "SCENES", {}),
+                        patch.dict(progress._TIMINGS, clear=True),
+                        patch.object(progress.SceneProgress, "INTERVAL_SECONDS", 0.01)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def add_job(self, sid):
+        photo = self.root / "uploads" / (sid + ".jpg")
+        photo.write_bytes(b"placeholder photo")
+        server.JOBS[sid] = dict(title=sid, photo=str(photo), state="queued", log=[])
+
+    def test_real_custom_subprocesses_have_independent_live_progress(self):
+        script = self.root / "generate.py"
+        script.write_text("import pathlib, sys, time\ntime.sleep(0.12)\n"
+                          "pathlib.Path(sys.argv[1]).write_bytes(b'scene')\n")
+        command = [sys.executable, str(script), "{out_pds}"]
+        server.OPTS.pipeline = (subprocess.list2cmdline(command) if os.name == "nt"
+                                else shlex.join(command))
+        for sid in ("first", "second"):
+            self.add_job(sid)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            threads = [threading.Thread(target=server.worker, args=(sid,))
+                       for sid in server.JOBS]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
+        lines = output.getvalue().splitlines()
+        for sid, job in server.JOBS.items():
+            self.assertEqual(job["state"], "done")
+            self.assertIn(sid, server.SCENES)
+            own_lines = [line for line in lines if line.startswith(f"[scene {sid} |")]
+            self.assertGreaterEqual(sum("Custom pipeline | ETA" in line for line in own_lines), 2)
+            self.assertIn("100% | done", own_lines[-1])
+            meta = json.loads((self.root / "scenes" / (sid + ".json")).read_text())
+            self.assertEqual(meta["title"], sid)
+
+    def test_default_pipeline_reports_each_stage(self):
+        self.add_job("default")
+        server.OPTS.sharp_dir = str(self.root)
+
+        def fake_run(cmd, log, **kwargs):
+            if cmd[1] == "-c":
+                target = self.root / "work/default/out/scene.ply"
+            else:
+                target = Path(cmd[cmd.index("-o") + 1])
+            target.write_bytes(b"placeholder output")
+            return 0
+
+        output = io.StringIO()
+        with patch.object(server, "run", side_effect=fake_run), contextlib.redirect_stdout(output):
+            server.worker("default")
+        self.assertEqual(server.JOBS["default"]["state"], "done")
+        for stage, _ in progress.DEFAULT_STAGES:
+            self.assertIn(stage, output.getvalue())
+
+    def test_subprocess_failure_and_timeout_finish_with_error(self):
+        for result in (subprocess.CompletedProcess(["generator"], 2, "", "bad input"),
+                       subprocess.TimeoutExpired(["generator"], 1800)):
+            with self.subTest(result=result):
+                self.add_job("broken")
+                server.OPTS.pipeline = "generator"
+                partial = self.root / "scenes/broken.pds"
+                partial.write_bytes(b"partial")
+                output = io.StringIO()
+                kwargs = ({"side_effect": result} if isinstance(result, Exception)
+                          else {"return_value": result})
+                with patch.object(server.subprocess, "run", **kwargs), contextlib.redirect_stdout(output):
+                    server.worker("broken")
+                self.assertEqual(server.JOBS["broken"]["state"], "error")
+                self.assertIn("FAILED", output.getvalue())
+                self.assertNotIn("100%", output.getvalue())
+                self.assertFalse(partial.exists())
+
+    def test_finalization_exception_is_not_reported_as_done(self):
+        self.add_job("broken")
+        output = io.StringIO()
+        with patch.object(server, "pipeline", return_value=True), \
+                patch.object(server, "refresh", side_effect=OSError("manifest failure")), \
+                contextlib.redirect_stdout(output):
+            server.worker("broken")
+        self.assertEqual(server.JOBS["broken"]["state"], "error")
+        self.assertIn("FAILED | exception: manifest failure", output.getvalue())
+        self.assertNotIn("100%", output.getvalue())
+
+    def test_reporter_startup_exception_finishes_job_with_error(self):
+        self.add_job("broken")
+        output = io.StringIO()
+        with patch.object(progress.threading.Thread, "start", side_effect=RuntimeError("no thread")), \
+                contextlib.redirect_stdout(output):
+            server.worker("broken")
+        self.assertEqual(server.JOBS["broken"]["state"], "error")
+        self.assertIn("finished", server.JOBS["broken"])
+        self.assertIn("FAILED | exception: no thread", output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
