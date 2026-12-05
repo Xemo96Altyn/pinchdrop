@@ -15,45 +15,23 @@ More scenes can be added locally or served over the LAN; see below.
 ## Quick start
 
 1. **Install the app.** Grab the APK from [Releases](../../releases) and sideload it with
-   `adb install -r pinchdrop.apk`. The package id is `com.pinchdrop.quest`.
-2. **Start the library.** On the PC, double-click `start.bat` (Windows) or run
+   `adb install -r pinchdrop.apk` or SideQuest.
+2. **Start the library.** On the PC, open `start.bat` (Windows) or run
    `./start.sh` (macOS/Linux). The first run creates `library/.venv`, installs the
    converters, fetches Apple **ML-SHARP** into `vendor/ml-sharp`, and opens the upload
    page. Later runs only start the server.
 3. **Upload a photo.** Open the printed URL on any device on the same Wi-Fi, pick a photo,
    and press **Upload**. The headset finds the server automatically and the scene appears
-   in the archive within a few seconds. No config editing and no manual conversion.
+   in the archive within a few minutes.
 
 The first run downloads several GB and needs Python 3.12 or 3.13 and git. ML-SHARP prediction runs
 on CPU, CUDA, or Apple MPS; a CUDA GPU is much faster. ML-SHARP is not bundled: Apple
 licenses its code and pretrained weights for noncommercial scientific research and
-academic development only, not for product development or commercial use. The script asks
-you to accept that before downloading it. If your firewall blocks UDP `47831` or TCP
+academic development only, not for product development or commercial use. If your firewall blocks UDP `47831` or TCP
 `8080`, allow the Python process, or set `libraryUrl` manually as described in
 [Configuration](#configuration). If pip cannot find a package (for example `setuptools`),
 the launcher retries against `pypi.org`; if that fails too, check `pip config list` and
 your proxy or VPN.
-
-## Download
-
-Grab the latest APK from the [Releases](../../releases) page and sideload it to a
-headset with developer mode enabled:
-
-```bash
-adb install -r pinchdrop.apk
-```
-
-The package id is `com.pinchdrop.quest`. The app is a standalone Android build for
-Quest; it does not need a PC while running.
-
-## Controls
-
-- **Hands:** pick a scene in the archive panel, pinch to pull the photo out, and open
-  your hand to reveal its scene.
-- **Quest controllers:** trigger works as a pinch and reveals the selected scene.
-- **Desktop/editor:** WASD moves, Q/E moves vertically, Shift accelerates, right mouse
-  looks, Space toggles pinch, R resets, P reseeds the card, 1–9 selects scenes, B starts
-  the benchmark.
 
 ## Manual scene setup (developers)
 
@@ -149,16 +127,6 @@ defaults to true.
 - [`core/`](core/) — portable C# core and console regression runner.
 - [`tools/`](tools/) — PDS builder, core sync, launcher, and LAN library server.
 - `start.bat` / `start.sh` — one-command launcher for the LAN library.
-
-## Removing the local install
-
-The launcher keeps everything inside the repo: packages go to `library/.venv`, all
-caches (pip, Hugging Face, torch/ML-SHARP) to `library/.cache`, ML-SHARP code to
-`vendor/ml-sharp`, and uploads/downloaded scenes to `library/`. Delete those directories
-to remove the project's local files. The system Python is not modified.
-
-On the first run the launcher moves an existing default pip cache and the ML-SHARP
-checkpoint into `library/.cache`, so they are not downloaded again.
 
 ## Licence and attribution
 
