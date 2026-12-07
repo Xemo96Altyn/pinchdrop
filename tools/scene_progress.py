@@ -31,9 +31,14 @@ def _console_text(value: str) -> str:
 class SceneProgress:
     INTERVAL_SECONDS = 5.0
 
-    def __init__(self, sid: str, title: str, *, custom: bool = False):
+    def __init__(self, sid: str, title: str, *, custom: bool = False,
+                 fill_occlusions: bool = False):
         self.label = _console_text(f"{sid} | {title}")
-        stages = CUSTOM_STAGES if custom else DEFAULT_STAGES
+        stages = list(CUSTOM_STAGES if custom else DEFAULT_STAGES)
+        if fill_occlusions and not custom:
+            fill_index = next(i for i, (name, _) in enumerate(stages)
+                              if name == "Converting splats") + 1
+            stages.insert(fill_index, ("Filling occlusions", 10.0))
         with _TIMINGS_LOCK:
             self.stages = [(name, _TIMINGS.get(name, estimate)) for name, estimate in stages]
         self.index = 0
