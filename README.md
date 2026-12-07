@@ -107,8 +107,17 @@ first port cannot be bound. The fallback requires an updated headset build.
 `--seed-dir unity/Project/Assets/StreamingAssets/scenes`, so autumn and snow stay in the
 manifest; do the same if you run `library_server.py` by hand.
 
-**Web works but the headset doesn't update:** If the server reports `WinError 10013`
-for a UDP port, Windows may have reserved that port or another process may own it.
+**Web works but the headset doesn't update:** If both discovery ports fail to bind,
+automatic discovery can't start even if it is enabled. On Windows, `WinError 10048`
+means the address is already in use. Check the port owners in PowerShell:
+
+```powershell
+Get-NetUDPEndpoint -LocalPort 47831,47832 | Select-Object LocalAddress, LocalPort, OwningProcess
+```
+
+If you identify another PinchDrop server, stop it and restart the intended one.
+For `WinError 10013` without a listener, check whether Windows reserves the port
+with `netsh interface ipv4 show excludedportrange protocol=udp`.
 If discovery still fails, set `libraryUrl` in the headset's app config to the LAN
 address printed by the launcher (for example, `http://192.168.1.20:8080`), keep
 `libraryAutoSync` true, and restart the app. Do not use `localhost`. Check that a

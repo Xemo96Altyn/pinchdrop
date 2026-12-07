@@ -2105,8 +2105,7 @@ def open_discovery_socket(http_port: int) -> socket.socket | None:
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            # An exclusive wildcard bind on Windows also conflicts with listeners on individual interfaces.
             sock.bind(("", port))
         except OSError as error:
             if sock is not None:
@@ -2118,8 +2117,13 @@ def open_discovery_socket(http_port: int) -> socket.socket | None:
             print(f"Older headset builds only discover on UDP port {DISCOVERY_PORTS[0]}. "
                   f"For those builds, set libraryUrl to http://<PC-LAN-IP>:{http_port}.", flush=True)
         return sock
-    print("Automatic headset discovery is disabled. The web library is still available. "
+    print("Automatic headset discovery could not start: neither UDP port could be bound. "
+          "The web library is still available. "
           f"Set libraryUrl to http://<PC-LAN-IP>:{http_port} in the headset config.json.", file=sys.stderr)
+    if sys.platform == "win32":
+        ports = ",".join(map(str, DISCOVERY_PORTS))
+        print(f"Check for existing listeners in PowerShell: Get-NetUDPEndpoint -LocalPort {ports} | "
+              "Select-Object LocalAddress, LocalPort, OwningProcess", file=sys.stderr)
     return None
 
 
