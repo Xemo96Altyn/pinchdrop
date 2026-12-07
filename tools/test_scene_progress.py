@@ -27,6 +27,7 @@ class ProgressTests(unittest.TestCase):
         output = io.StringIO()
         with patch.object(progress.time, "monotonic", return_value=100) as clock:
             reporter = progress.SceneProgress("one", "First scene")
+            self.assertEqual(reporter.stages, list(progress.DEFAULT_STAGES))
             with contextlib.redirect_stdout(output):
                 reporter.start()
                 clock.return_value = 102
@@ -48,6 +49,17 @@ class ProgressTests(unittest.TestCase):
         next_run = progress.SceneProgress("two", "Next scene")
         self.assertEqual(dict(next_run.stages)["Predicting 3D scene"], 60)
         self.assertFalse(reporter.thread.is_alive())
+
+    def test_fill_occlusions_adds_stage_after_conversion(self):
+        reporter = progress.SceneProgress("filled", "Filled scene", fill_occlusions=True)
+        self.assertEqual(
+            reporter.stages,
+            [*progress.DEFAULT_STAGES[:3], ("Filling occlusions", 10.0),
+             *progress.DEFAULT_STAGES[3:]],
+        )
+        custom = progress.SceneProgress("custom", "Custom scene", custom=True,
+                                        fill_occlusions=True)
+        self.assertEqual(custom.stages, list(progress.CUSTOM_STAGES))
 
     def test_overrun_stays_incomplete_and_failed_timings_are_not_learned(self):
         output = io.StringIO()
@@ -78,7 +90,8 @@ class WorkerProgressTests(unittest.TestCase):
         (self.root / "uploads").mkdir()
         opts = argparse.Namespace(pipeline="", sharp_dir="", sharp_pythonpath="",
                                   tools_dir=str(Path(__file__).parent), max_splats=100,
-                                  reveal_scale=0.86, mirror_x=True)
+                                  reveal_scale=0.86, mirror_x=True,
+                                  fill_occlusions=False, fill_radius=24)
         for context in (patch.object(server, "LIB", root.name, create=True),
                         patch.object(server, "OPTS", opts, create=True),
                         patch.object(server, "JOBS", {}), patch.object(server, "SCENES", {}),
@@ -99,6 +112,7 @@ class WorkerProgressTests(unittest.TestCase):
         command = [sys.executable, str(script), "{out_pds}"]
         server.OPTS.pipeline = (subprocess.list2cmdline(command) if os.name == "nt"
                                 else shlex.join(command))
+        server.OPTS.fill_occlusions = True
         for sid in ("first", "second"):
             self.add_job(sid)
         output = io.StringIO()
@@ -117,6 +131,7 @@ class WorkerProgressTests(unittest.TestCase):
             own_lines = [line for line in lines if line.startswith(f"[scene {sid} |")]
             self.assertGreaterEqual(sum("Custom pipeline | ETA" in line for line in own_lines), 2)
             self.assertIn("100% | done", own_lines[-1])
+            self.assertNotIn("Filling occlusions", "\n".join(own_lines))
             meta = json.loads((self.root / "scenes" / (sid + ".json")).read_text())
             self.assertEqual(meta["title"], sid)
 
@@ -138,6 +153,69 @@ class WorkerProgressTests(unittest.TestCase):
         self.assertEqual(server.JOBS["default"]["state"], "done")
         for stage, _ in progress.DEFAULT_STAGES:
             self.assertIn(stage, output.getvalue())
+
+    def test_fill_occlusions_runs_before_build_and_reports_progress(self):
+        self.add_job("filled")
+        server.OPTS.sharp_dir = str(self.root)
+        server.OPTS.fill_occlusions = True
+        server.OPTS.fill_radius = 37
+        commands = []
+
+        def fake_run(cmd, log, **kwargs):
+            commands.append(cmd)
+            if cmd[1] == "-c":
+                target = self.root / "work/filled/out/scene.ply"
+            else:
+                target = Path(cmd[cmd.index("-o") + 1])
+            target.write_bytes(b"placeholder output")
+            return 0
+
+        output = io.StringIO()
+        with patch.object(server, "run", side_effect=fake_run), contextlib.redirect_stdout(output):
+            server.worker("filled")
+
+        self.assertEqual(server.JOBS["filled"]["state"], "done")
+        expected_splat = str(self.root / "work/filled/filled.splat")
+        filled_splat = str(self.root / "work/filled/filled.filled.splat")
+        self.assertEqual(commands[2], [
+            sys.executable, str(Path(__file__).parent / "fill_splats.py"), expected_splat,
+            "-o", filled_splat, "--radius", "37",
+        ])
+        self.assertEqual(commands[3][1:4], [
+            str(Path(__file__).parent / "pdsbuild.py"), "build", filled_splat,
+        ])
+        progress_text = output.getvalue()
+        self.assertLess(progress_text.index("Converting splats"),
+                        progress_text.index("Filling occlusions"))
+        self.assertLess(progress_text.index("Filling occlusions"),
+                        progress_text.index("Building scene"))
+
+    def test_fill_occlusions_failure_stops_before_build(self):
+        self.add_job("fill-failed")
+        server.OPTS.sharp_dir = str(self.root)
+        server.OPTS.fill_occlusions = True
+        commands = []
+
+        def fake_run(cmd, log, **kwargs):
+            commands.append(cmd)
+            if cmd[1] == "-c":
+                (self.root / "work/fill-failed/out/scene.ply").write_bytes(b"ply")
+                return 0
+            if cmd[1].endswith("ply_to_splat.py"):
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"splat")
+                return 0
+            if cmd[1].endswith("fill_splats.py"):
+                return 1
+            self.fail("pdsbuild must not run when filling fails")
+
+        output = io.StringIO()
+        with patch.object(server, "run", side_effect=fake_run), contextlib.redirect_stdout(output):
+            server.worker("fill-failed")
+
+        self.assertEqual(server.JOBS["fill-failed"]["state"], "error")
+        self.assertEqual(len(commands), 3)
+        self.assertTrue(commands[-1][1].endswith("fill_splats.py"))
+        self.assertIn("Filling occlusions", output.getvalue())
 
     def test_subprocess_failure_and_timeout_finish_with_error(self):
         for result in (subprocess.CompletedProcess(["generator"], 2, "", "bad input"),
