@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -14,6 +15,7 @@ namespace PinchDrop.Quest
     public static class LibraryDiscovery
     {
         public const int Port = 47831;
+        static readonly int[] Ports = { Port, 47832 };
         const string Request = "PINCHDROP_DISCOVER_V1";
         const string ReplyPrefix = "PINCHDROP_LIBRARY_V1 ";
 
@@ -45,20 +47,28 @@ namespace PinchDrop.Quest
                 using (var udp = new UdpClient(AddressFamily.InterNetwork))
                 {
                     udp.EnableBroadcast = true;
-                    udp.Client.ReceiveTimeout = timeoutMs;
                     byte[] request = Encoding.ASCII.GetBytes(Request);
                     foreach (var broadcast in Broadcasts())
                     {
-                        try { udp.Send(request, request.Length, new IPEndPoint(broadcast, Port)); }
-                        catch (Exception) { }
+                        foreach (int port in Ports)
+                        {
+                            try { udp.Send(request, request.Length, new IPEndPoint(broadcast, port)); }
+                            catch (SocketException) { }
+                        }
                     }
 
                     var from = new IPEndPoint(IPAddress.Any, 0);
-                    string reply = Encoding.ASCII.GetString(udp.Receive(ref from));
-                    if (!reply.StartsWith(ReplyPrefix, StringComparison.Ordinal)) return null;
-                    if (!int.TryParse(reply.Substring(ReplyPrefix.Length).Trim(), out int httpPort) ||
-                        httpPort <= 0 || httpPort > 65535) return null;
-                    return $"http://{from.Address}:{httpPort}";
+                    var elapsed = Stopwatch.StartNew();
+                    while (elapsed.ElapsedMilliseconds < timeoutMs)
+                    {
+                        udp.Client.ReceiveTimeout = (int)Math.Max(1, timeoutMs - elapsed.ElapsedMilliseconds);
+                        string reply = Encoding.ASCII.GetString(udp.Receive(ref from));
+                        if (reply.StartsWith(ReplyPrefix, StringComparison.Ordinal) &&
+                            int.TryParse(reply.Substring(ReplyPrefix.Length).Trim(), out int httpPort) &&
+                            httpPort > 0 && httpPort <= 65535)
+                            return $"http://{from.Address}:{httpPort}";
+                    }
+                    return null;
                 }
             }
             catch (Exception)
