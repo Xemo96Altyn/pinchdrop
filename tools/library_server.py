@@ -201,10 +201,20 @@ def pipeline(photo: str, sid: str, title: str, log: list[str],
     if run([py, os.path.join(OPTS.tools_dir, "ply_to_splat.py"), ply, "-o", splat,
             "--min-depth", "0.3"], log) != 0:
         return False
+    splat_for_build = splat
+    if getattr(OPTS, "fill_occlusions", False):
+        filled_splat = os.path.join(work, sid + ".filled.splat")
+        if progress:
+            progress.stage("Filling occlusions")
+        if run([py, os.path.join(OPTS.tools_dir, "fill_splats.py"), splat,
+                "-o", filled_splat, "--radius",
+                str(getattr(OPTS, "fill_radius", 24))], log) != 0:
+            return False
+        splat_for_build = filled_splat
     pds = os.path.join(scene_dir(), sid + ".pds")
     if progress:
         progress.stage("Building scene")
-    if run([py, os.path.join(OPTS.tools_dir, "pdsbuild.py"), "build", splat, "-o", pds,
+    if run([py, os.path.join(OPTS.tools_dir, "pdsbuild.py"), "build", splat_for_build, "-o", pds,
             "--max-splats", str(OPTS.max_splats), "--thinning", "random", "--min-depth", "0.3",
             "--chunk-size", "65536", "--id", sid, "--title", title, "--title-en", title,
             "--photo", sid + ".jpg"], log) != 0:
@@ -227,7 +237,8 @@ def pipeline(photo: str, sid: str, title: str, log: list[str],
 
 def worker(sid: str) -> None:
     job = JOBS[sid]
-    progress = SceneProgress(sid, job["title"], custom=bool(OPTS.pipeline))
+    progress = SceneProgress(sid, job["title"], custom=bool(OPTS.pipeline),
+                             fill_occlusions=getattr(OPTS, "fill_occlusions", False))
     with STATE_LOCK:
         job["state"] = "running"
         job["started"] = time.time()
@@ -1317,6 +1328,7 @@ const I18N = {
       'Preparing': 'Preparing photo',
       'Predicting 3D scene': 'Predicting 3D scene',
       'Converting splats': 'Converting splats',
+      'Filling occlusions': 'Filling occlusions',
       'Building scene': 'Building scene',
       'Finalizing scene': 'Finalizing',
       'Custom pipeline': 'Processing scene',
@@ -1375,6 +1387,7 @@ const I18N = {
       'Preparing': 'Подготовка фото',
       'Predicting 3D scene': 'Построение 3D-сцены',
       'Converting splats': 'Конвертация сплатов',
+      'Filling occlusions': 'Заполнение скрытых областей',
       'Building scene': 'Сборка сцены',
       'Finalizing scene': 'Финализация',
       'Custom pipeline': 'Обработка сцены',
@@ -2116,6 +2129,10 @@ def main() -> int:
                     help="extra PYTHONPATH for the sharp step, e.g. a stub dir providing gsplat")
     ap.add_argument("--tools-dir", default=os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--max-splats", type=int, default=600000)
+    ap.add_argument("--fill-occlusions", action="store_true",
+                    help="fill occluded areas in generated splats before building the scene")
+    ap.add_argument("--fill-radius", type=int, choices=range(1, 129), default=24,
+                    help="neighborhood radius for --fill-occlusions (1..128)")
     ap.add_argument("--reveal-scale", type=float, default=0.86)
     ap.add_argument("--mirror-x", action="store_true", default=True)
     ap.add_argument("--seed-dir", default="",

@@ -105,6 +105,16 @@ address; an empty value disables syncing. `start_library.py` passes
 `--seed-dir unity/Project/Assets/StreamingAssets/scenes`, so autumn and snow stay in the
 manifest; do the same if you run `library_server.py` by hand.
 
+### Experimental hidden-area fill
+
+Run `./start.sh --fill-occlusions` (Windows: `start.bat --fill-occlusions`) to extend
+background splats behind foreground depth edges for new photo uploads. It copies
+nearby background color and shape, rather than reconstructing unseen objects.
+The default is off; existing scenes and custom pipelines are unchanged. Use
+`--fill-radius 16` to reduce the extension distance if the result looks stretched.
+See [the feasibility notes and standalone converter](docs/occlusion-fill.md) for
+limitations and the route to generative scene completion.
+
 ## Configuration
 
 The app writes a `config.json` into its persistent data directory on first run. It
