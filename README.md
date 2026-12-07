@@ -27,8 +27,8 @@ More scenes can be added locally or served over the LAN; see below.
 The first run downloads several GB and needs Python 3.12 or 3.13 and git. ML-SHARP prediction runs
 on CPU, CUDA, or Apple MPS; a CUDA GPU is much faster. ML-SHARP is not bundled: Apple
 licenses its code and pretrained weights for noncommercial scientific research and
-academic development only, not for product development or commercial use. If your firewall blocks UDP `47831` or TCP
-`8080`, allow the Python process, or set `libraryUrl` manually as described in
+academic development only, not for product development or commercial use. If your firewall blocks
+the library, allow its Python process on your private network, or set `libraryUrl` manually as described in
 [Configuration](#configuration). If pip cannot find a package (for example `setuptools`),
 the launcher retries against `pypi.org`; if that fails too, check `pip config list` and
 your proxy or VPN.
@@ -99,11 +99,21 @@ them, in which case ETA is shown as unknown until the next stage. Successful GET
 requests (including library/status polling) are quiet; errors
 and requests that change the library are still logged.
 
-The headset finds the server by UDP broadcast on port `47831` and pulls new scenes from
-`/api/scenes`. If discovery is blocked, set `libraryUrl` to a real `http://host:8080`
-address; an empty value disables syncing. `start_library.py` passes
+The headset finds the server by UDP broadcast and pulls scene changes from
+`/api/scenes` over HTTP. Discovery uses UDP `47831`, with `47832` as a fallback if the
+first port cannot be bound. The fallback requires an updated headset build.
+`start_library.py` passes
 `--seed-dir unity/Project/Assets/StreamingAssets/scenes`, so autumn and snow stay in the
 manifest; do the same if you run `library_server.py` by hand.
+
+**Web works but the headset doesn't update:** If the server reports `WinError 10013`
+for a UDP port, Windows may have reserved that port or another process may own it.
+If discovery still fails, set `libraryUrl` in the headset's `config.json` to the LAN
+address printed by the launcher (for example, `http://192.168.1.20:8080`), keep
+`libraryAutoSync` true, and restart the app. Do not use `localhost`. Check that a
+phone on the same Wi-Fi can open that address; the headset needs the HTTP port even
+when skipping discovery. If the error instead names a **TCP** port, check for a second
+server instance or start with a free `--port` and use that port in the URL.
 
 ### Experimental hidden-area fill
 
