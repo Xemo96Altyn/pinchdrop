@@ -52,7 +52,7 @@ LIB = ""
 
 # The headset broadcasts this on the LAN and the server answers with its HTTP port, so a fresh
 # install finds the library without anyone editing config.json or typing an IP.
-DISCOVERY_PORT = 47831
+DISCOVERY_PORTS = (47831, 47832)
 DISCOVERY_REQUEST = b"PINCHDROP_DISCOVER_V1"
 DISCOVERY_REPLY = b"PINCHDROP_LIBRARY_V1 "
 
@@ -2100,22 +2100,39 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"removed": removed})
 
 
-def discovery_loop(http_port: int) -> None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind(("", DISCOVERY_PORT))
-    except OSError as e:
-        print(f"discovery disabled: {e}", file=sys.stderr)
-        return
-    print(f"discovery: udp {DISCOVERY_PORT}")
-    while True:
+def open_discovery_socket(http_port: int) -> socket.socket | None:
+    for port in DISCOVERY_PORTS:
+        sock = None
         try:
-            data, addr = sock.recvfrom(256)
-            if data.strip() == DISCOVERY_REQUEST:
-                sock.sendto(DISCOVERY_REPLY + str(http_port).encode(), addr)
-        except OSError:
-            time.sleep(0.5)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("", port))
+        except OSError as error:
+            if sock is not None:
+                sock.close()
+            print(f"Discovery could not bind UDP port {port}: {error}", file=sys.stderr)
+            continue
+        print(f"Discovery listening on UDP port {port}", flush=True)
+        if port != DISCOVERY_PORTS[0]:
+            print("Older headset builds only discover on UDP port 47831. "
+                  f"For those builds, set libraryUrl to http://<PC-LAN-IP>:{http_port}.", flush=True)
+        return sock
+    print("Automatic headset discovery is disabled. The web library is still available. "
+          f"Set libraryUrl to http://<PC-LAN-IP>:{http_port} in the headset config.json.", file=sys.stderr)
+    return None
+
+
+def discovery_loop(sock: socket.socket, http_port: int) -> None:
+    reply = DISCOVERY_REPLY + str(http_port).encode("ascii")
+    with sock:
+        while True:
+            try:
+                data, addr = sock.recvfrom(256)
+                if data.strip() == DISCOVERY_REQUEST:
+                    sock.sendto(reply, addr)
+            except OSError:
+                time.sleep(0.5)
 
 
 def main() -> int:
@@ -2167,11 +2184,19 @@ def main() -> int:
     refresh()
     print(f"library: {LIB}")
     print(f"scenes:  {len(SCENES)}")
-    httpd = ThreadingHTTPServer((OPTS.host, OPTS.port), Handler)
+    try:
+        httpd = ThreadingHTTPServer((OPTS.host, OPTS.port), Handler)
+    except OSError as error:
+        print(f"Could not start the web library on {OPTS.host}:{OPTS.port} (TCP): {error}\n"
+              "Check for an already-running library server, or restart with a free --port.", file=sys.stderr)
+        return 1
     if not OPTS.no_discover and OPTS.host not in ("127.0.0.1", "localhost"):
-        threading.Thread(target=discovery_loop, args=(httpd.server_address[1],), daemon=True).start()
-    print(f"listening on http://{OPTS.host}:{httpd.server_address[1]}/")
-    httpd.serve_forever()
+        sock = open_discovery_socket(httpd.server_address[1])
+        if sock is not None:
+            threading.Thread(target=discovery_loop, args=(sock, httpd.server_address[1]), daemon=True).start()
+    print(f"listening on http://{OPTS.host}:{httpd.server_address[1]}/", flush=True)
+    with httpd:
+        httpd.serve_forever()
     return 0
 
 
