@@ -100,7 +100,7 @@ class WorkerProgressTests(unittest.TestCase):
                                   tools_dir=str(Path(__file__).parent), max_splats=100,
                                   reveal_scale=0.86, mirror_x=True,
                                   fill_occlusions=False, fill_mode="inpaint",
-                                  fill_inpainter="auto", fill_radius=24)
+                                  fill_radius=24)
         for context in (patch.object(server, "LIB", root.name, create=True),
                         patch.object(server, "OPTS", opts, create=True),
                         patch.object(server, "JOBS", {}), patch.object(server, "SCENES", {}),

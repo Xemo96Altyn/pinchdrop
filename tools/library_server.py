@@ -140,6 +140,10 @@ def run(cmd: list[str], log: list[str], cwd: str | None = None,
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    if LIB:
+        cache_dir = os.path.join(LIB, ".cache")
+        env.setdefault("TORCH_HOME", os.path.join(cache_dir, "torch"))
+        env.setdefault("HF_HOME", os.path.join(cache_dir, "huggingface"))
     if OPTS.sharp_pythonpath:
         env["PYTHONPATH"] = OPTS.sharp_pythonpath + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -243,9 +247,6 @@ def pipeline(photo: str, sid: str, title: str, log: list[str],
             "--sharp-dir",
             OPTS.sharp_dir,
         ]
-        fill_inpainter = getattr(OPTS, "fill_inpainter", "auto")
-        if fill_inpainter != "auto":
-            inpaint_cmd += ["--inpainter", fill_inpainter]
 
         if run(inpaint_cmd, log, on_line=_on_inpaint_line) != 0:
             detail = ""
@@ -2260,10 +2261,8 @@ def main() -> int:
     ap.add_argument("--fill-occlusions", action="store_true",
                     help="fill occluded areas behind foreground objects before building the scene")
     ap.add_argument("--fill-mode", choices=("inpaint", "extend"), default="inpaint",
-                    help="inpaint: context-aware LaMa/SDXL + 2-pass SHARP (default); "
+                    help="inpaint: context-aware SDXL + 2-pass SHARP (default); "
                          "extend: legacy lightweight splat extension")
-    ap.add_argument("--fill-inpainter", choices=("auto", "sdxl", "lama"), default="auto",
-                    help="2D inpainter backend for --fill-mode inpaint (auto uses SDXL on CUDA)")
     ap.add_argument("--fill-radius", type=int, choices=range(1, 129), default=24,
                     help="neighborhood radius for --fill-mode extend (1..128)")
     ap.add_argument("--reveal-scale", type=float, default=0.86)

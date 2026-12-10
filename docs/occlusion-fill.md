@@ -34,13 +34,12 @@ and producing standard `.pds` scenes for the Quest renderer:
      smooth floors/walls.
    - The mask is dilated by 9 px on the `768×768` grid (with bottom-border extension for
      shoe/foot coverage) to cover silhouette halos.
-3. **2D background inpainting (`Big-LaMa` → `SDXL-Inpaint`):**
-   - **Coarse fill (`Big-LaMa`):** Removes the foreground cleanly with zero trace of the object.
-   - **Sharp refinement (`--inpainter auto` on CUDA / `--inpainter sdxl`):** Crops a padded
-     context region around the mask and refines the LaMa base using
-     `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` (`strength=0.78`) for sharp,
-     photorealistic background textures. Pass `--inpainter lama` (or run on CPU) for the fast
-     LaMa-only fill. Pixels outside the mask stay 100% original.
+3. **2D background inpainting (`SDXL-Inpaint`):**
+   - Prefills the masked interior from the nearest surrounding background pixels so foreground
+     colors cannot bleed across the mask boundary during resize or VAE encoding.
+   - Crops a padded context region around the mask and inpaints with
+     `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` (`strength=0.99`) for sharp,
+     photorealistic background textures. Pixels outside the mask stay 100% original.
 4. **Pass 2 (`ML-SHARP`):** Predicts clean background Gaussians from the inpainted RGB image using
    the exact same focal length `f_px`.
 5. **Two-stage disparity alignment (`1/z`):**
@@ -58,12 +57,12 @@ and producing standard `.pds` scenes for the Quest renderer:
 ### Model weights & licenses
 
 - **Apple ML-SHARP** (`sharp_2572gikvuh.pt`): Apple noncommercial research license.
-- **Big-LaMa** (`big-lama.pt`, ~200 MB, Apache 2.0): downloaded on first `--fill-occlusions` run
-  from `simple-lama-inpainting` releases into `$TORCH_HOME/checkpoints/big-lama.pt`
-  (`library/.cache/torch` when launched via `start.bat` / `start.sh`).
-- **Torchvision Mask R-CNN ResNet50-FPN v2** (BSD-3-Clause): cached in `$TORCH_HOME/checkpoints/`.
-- **SDXL Inpainting** (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`, OpenRAIL++): cached in
-  `$HF_HOME` (`library/.cache/huggingface`) when running `--inpainter auto`/`sdxl` on CUDA.
+- **Torchvision Mask R-CNN ResNet50-FPN v2** (BSD-3-Clause): cached in
+  `$TORCH_HOME/checkpoints/` (`library/.cache/torch` inside the project).
+- **SDXL Inpainting** (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`, OpenRAIL++, ~6.5 GB):
+  automatically downloaded into `$HF_HOME` (`library/.cache/huggingface` inside the project) on
+  the first `start.bat --fill-occlusions` / `./start.sh --fill-occlusions` run (along with
+  `diffusers`, `transformers`, and `accelerate` in `library/.venv`).
 
 ### Usage
 

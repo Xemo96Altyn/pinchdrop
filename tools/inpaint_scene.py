@@ -7,7 +7,7 @@ Pipeline:
    - semantic instance masks (Mask R-CNN) validated against a background depth jump
      (with the bottom 20% excluded so standing feet on a floor are not rejected), OR
    - bidirectional depth-bridge detection (catches poles, trees, statues, etc.).
-3. Inpaint the dilated occluder mask in 2D RGB with Big-LaMa (TorchScript).
+3. Inpaint the dilated occluder mask in 2D RGB with SDXL-Inpaint (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`).
 4. Run ML-SHARP (pass 2) on the clean background image with the exact same f_px.
 5. Align pass-2 inverse depth (1/z) to pass-1 outside the mask via robust affine fit
    plus a 2D discrete Laplace seam solver across the mask boundary.
@@ -23,16 +23,16 @@ from pathlib import Path
 import sys
 from typing import Any
 
+_PROJECT_CACHE = Path(__file__).resolve().parents[1] / "library" / ".cache"
+os.environ.setdefault("TORCH_HOME", str(_PROJECT_CACHE / "torch"))
+os.environ.setdefault("HF_HOME", str(_PROJECT_CACHE / "huggingface"))
+
 import numpy as np
 from PIL import Image
 from scipy import ndimage, sparse
 from scipy.sparse.linalg import spsolve
 import torch
-import torch.nn.functional as F
 
-LAMA_MODEL_URL = (
-    "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
-)
 SDXL_INPAINT_MODEL_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 SHARP_DEFAULT_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt"
 COCO_PERSON_ACCESSORY_LABELS = frozenset({
@@ -492,7 +492,7 @@ def build_occluder_mask(
         return empty, empty
 
     if fg_frac > 0.60:
-        # Too much of the frame masked: keep only compact instances (< 45%) so LaMa has context.
+        # Too much of the frame masked: keep only compact instances (< 45%) so SDXL has context.
         trimmed = np.zeros((h, w), dtype=bool)
         if semantic_instances:
             trimmed = filter_semantic_masks_by_depth(
@@ -530,36 +530,6 @@ def build_occluder_mask(
     return fg_mask, inpaint_mask
 
 
-def pad_to_modulo(tensor: torch.Tensor, mod: int = 8) -> tuple[torch.Tensor, tuple[int, int]]:
-    """Reflect-pad a 4D `(B, C, H, W)` tensor on right/bottom so H and W are divisible by `mod`."""
-    if tensor.ndim != 4:
-        raise ValueError(f"expected 4D tensor, got {tensor.ndim}D")
-    _, _, h, w = tensor.shape
-    pad_h = (mod - (h % mod)) % mod
-    pad_w = (mod - (w % mod)) % mod
-    if pad_h == 0 and pad_w == 0:
-        return tensor, (h, w)
-    # Reflect padding requires pad < dimension; replicate if a tiny tensor is smaller.
-    mode = "reflect" if (pad_h < h and pad_w < w) else "replicate"
-    padded = F.pad(tensor, (0, pad_w, 0, pad_h), mode=mode)
-    return padded, (h, w)
-
-
-def load_lama_model(
-    device: torch.device, checkpoint_path: Path | None = None
-) -> torch.jit.ScriptModule:
-    """Load (and cache/download if missing) the TorchScript Big-LaMa checkpoint."""
-    if checkpoint_path is None:
-        checkpoint_path = Path(torch.hub.get_dir()) / "checkpoints" / "big-lama.pt"
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    if not checkpoint_path.is_file():
-        print(f"[inpaint] downloading Big-LaMa checkpoint -> {checkpoint_path}", flush=True)
-        torch.hub.download_url_to_file(LAMA_MODEL_URL, str(checkpoint_path), progress=True)
-    model = torch.jit.load(str(checkpoint_path), map_location=device)
-    model.eval()
-    return model
-
-
 def _feather_composite(
     base_rgb: np.ndarray,
     filled_rgb: np.ndarray,
@@ -577,67 +547,20 @@ def _feather_composite(
     return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
 
 
-def inpaint_lama(
-    image_rgb: np.ndarray,
-    mask_bool: np.ndarray,
-    model: torch.jit.ScriptModule,
-    device: torch.device,
-    *,
-    max_size: int = 1024,
-) -> np.ndarray:
-    """Context-aware 2D background fill with Big-LaMa; pixels outside `mask_bool` stay exact."""
-    h, w = image_rgb.shape[:2]
-    mask_u8 = mask_bool.astype(np.uint8) * 255
-    mask_full = np.asarray(Image.fromarray(mask_u8).resize((w, h), Image.NEAREST)) > 127
-    if not mask_full.any():
-        return image_rgb.copy()
-
-    scale = min(1.0, float(max_size) / float(max(h, w)))
-    work_w = max(8, int(round(w * scale)))
-    work_h = max(8, int(round(h * scale)))
-
-    if work_w != w or work_h != h:
-        img_work = np.asarray(
-            Image.fromarray(image_rgb).resize((work_w, work_h), Image.BILINEAR)
-        )
-        mask_work = (
-            np.asarray(
-                Image.fromarray(mask_full.astype(np.uint8) * 255).resize(
-                    (work_w, work_h), Image.NEAREST
-                )
-            )
-            > 127
-        )
-    else:
-        img_work = image_rgb
-        mask_work = mask_full
-
-    img_t = (
-        torch.from_numpy(img_work.copy()).permute(2, 0, 1).unsqueeze(0).float().to(device)
-        / 255.0
+def _prefill_masked_background(crop_img: np.ndarray, crop_mask: np.ndarray) -> np.ndarray:
+    """Fill masked pixels from nearest unmasked background so foreground color never bleeds in."""
+    if not crop_mask.any() or crop_mask.all():
+        return crop_img.copy()
+    indices = ndimage.distance_transform_edt(
+        crop_mask, return_distances=False, return_indices=True
     )
-    mask_t = (
-        torch.from_numpy(mask_work.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(device)
-    )
-
-    img_pad, orig_hw = pad_to_modulo(img_t, mod=8)
-    mask_pad, _ = pad_to_modulo(mask_t, mod=8)
-
-    with torch.no_grad():
-        out = model(img_pad, mask_pad)
-    out = out[:, :, : orig_hw[0], : orig_hw[1]]
-    out_np = out[0].permute(1, 2, 0).detach().cpu().numpy()
-    # Handle either [0, 1] or [0, 255] TorchScript exports dynamically.
-    if float(np.nanmax(out_np)) <= 1.5:
-        out_np = out_np * 255.0
-    out_u8 = np.clip(np.rint(out_np), 0, 255).astype(np.uint8)
-
-    if (work_w, work_h) != (w, h):
-        out_full = np.asarray(Image.fromarray(out_u8).resize((w, h), Image.BICUBIC))
-    else:
-        out_full = out_u8
-
-    return _feather_composite(image_rgb, out_full, mask_full, sigma=1.5, erode_iters=3)
+    filled = crop_img[indices[0], indices[1]].astype(np.float32)
+    out = crop_img.copy()
+    for ch in range(out.shape[2]):
+        smoothed = ndimage.gaussian_filter(filled[:, :, ch], sigma=3.0)
+        ch_vals = np.clip(np.rint(smoothed), 0, 255).astype(np.uint8)
+        out[:, :, ch] = np.where(crop_mask, ch_vals, out[:, :, ch])
+    return out
 
 
 def compute_context_crop(
@@ -665,33 +588,48 @@ def compute_context_crop(
     )
 
 
-def _resolve_inpainter(requested: str, device: torch.device) -> str:
-    if requested != "auto":
-        return requested
-    if device.type == "cuda":
-        try:
-            import diffusers  # noqa: F401
+def download_sdxl_weights(
+    model_id: str = SDXL_INPAINT_MODEL_ID, device_name: str = "default"
+) -> Path:
+    """Ensure SDXL inpainting weights are cached in `HF_HOME` inside the project library."""
+    from diffusers import StableDiffusionXLInpaintPipeline
 
-            return "sdxl"
-        except ImportError:
-            pass
-    return "lama"
+    device = _select_device(device_name)
+    variant = "fp16" if device.type == "cuda" else None
+    try:
+        cached = StableDiffusionXLInpaintPipeline.download(
+            model_id,
+            variant=variant,
+            use_safetensors=True,
+            local_files_only=True,
+        )
+        return Path(cached)
+    except Exception:
+        print(
+            f"[inpaint] downloading SDXL weights ({model_id}) -> {os.environ['HF_HOME']}",
+            flush=True,
+        )
+        downloaded = StableDiffusionXLInpaintPipeline.download(
+            model_id,
+            variant=variant,
+            use_safetensors=True,
+        )
+        return Path(downloaded)
 
 
-def inpaint_sdxl_refine(
+def inpaint_sdxl(
     image_orig: np.ndarray,
-    image_lama: np.ndarray,
     mask_bool: np.ndarray,
     device: torch.device,
     *,
     model_id: str = SDXL_INPAINT_MODEL_ID,
     steps: int = 24,
-    strength: float = 0.78,
-    guidance_scale: float = 7.0,
+    strength: float = 0.99,
+    guidance_scale: float = 7.5,
     target_size: int = 1024,
     seed: int = 42,
 ) -> np.ndarray:
-    """Refine a LaMa coarse fill with SDXL-Inpaint on a padded context crop."""
+    """Inpaint masked background regions directly with SDXL-Inpaint on a padded context crop."""
     from diffusers import DPMSolverMultistepScheduler, StableDiffusionXLInpaintPipeline
 
     h, w = image_orig.shape[:2]
@@ -701,8 +639,8 @@ def inpaint_sdxl_refine(
         return image_orig.copy()
 
     y0, y1, x0, x1 = compute_context_crop(mask_full, h, w)
-    crop_img = image_lama[y0:y1, x0:x1]
     crop_mask = mask_full[y0:y1, x0:x1]
+    crop_img = _prefill_masked_background(image_orig[y0:y1, x0:x1], crop_mask)
     ch, cw = crop_img.shape[:2]
 
     scale = float(target_size) / float(max(ch, cw))
@@ -1242,7 +1180,6 @@ def _write_debug_artifacts(
     g_orig: Any,
     g_merged: Any,
     f_px: float,
-    image_lama: np.ndarray | None = None,
 ) -> None:
     debug_dir.mkdir(parents=True, exist_ok=True)
     h, w = image_rgb.shape[:2]
@@ -1263,8 +1200,6 @@ def _write_debug_artifacts(
     Image.fromarray(np.clip(np.rint(overlay), 0, 255).astype(np.uint8)).save(
         debug_dir / "02_mask_overlay.png"
     )
-    if image_lama is not None:
-        Image.fromarray(image_lama).save(debug_dir / "03a_lama_bg.png")
     Image.fromarray(image_bg).save(debug_dir / "03_inpainted_bg.png")
 
     vmin = float(np.nanpercentile(z_orig, 2))
@@ -1411,26 +1346,23 @@ def process_photo(
     *,
     sharp_dir: Path | None = None,
     sharp_checkpoint: Path | None = None,
-    lama_checkpoint: Path | None = None,
     device_name: str = "default",
     depth_ratio: float = 1.15,
     score_thresh: float = 0.55,
     dilate_px: int = 9,
     max_inpaint_size: int = 1024,
-    inpainter: str = "auto",
     sdxl_model: str = SDXL_INPAINT_MODEL_ID,
     use_semantic: bool = True,
     debug_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Run full Variant B pipeline from a single photo to an occlusion-filled .ply."""
+    """Run full occlusion-completion pipeline from a single photo to an occlusion-filled .ply."""
     _import_sharp(sharp_dir)
     from sharp.cli.predict import predict_image
     from sharp.models import PredictorParams, create_predictor
     from sharp.utils import io as sharp_io
 
     device = _select_device(device_name)
-    active_inpainter = _resolve_inpainter(inpainter, device)
-    print(f"[inpaint] device={device.type}, inpainter={active_inpainter}", flush=True)
+    print(f"[inpaint] device={device.type}, inpainter=sdxl ({sdxl_model})", flush=True)
     image_rgb, _, f_px = sharp_io.load_rgb(photo)
     h, w = image_rgb.shape[:2]
 
@@ -1484,27 +1416,13 @@ def process_photo(
             "final_splats": int(g_orig.mean_vectors.shape[1]),
         }
 
-    lama = load_lama_model(device, lama_checkpoint)
-    try:
-        image_lama = inpaint_lama(
-            image_rgb, inpaint_mask, lama, device, max_size=max_inpaint_size
-        )
-    finally:
-        del lama
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-    if active_inpainter == "sdxl":
-        image_bg = inpaint_sdxl_refine(
-            image_rgb,
-            image_lama,
-            inpaint_mask,
-            device,
-            model_id=sdxl_model,
-        )
-    else:
-        image_bg = image_lama
+    image_bg = inpaint_sdxl(
+        image_rgb,
+        inpaint_mask,
+        device,
+        model_id=sdxl_model,
+        target_size=max_inpaint_size,
+    )
 
     predictor.to(device)
     g_bg = predict_image(predictor, image_bg, f_px, device).to(torch.device("cpu"))
@@ -1538,7 +1456,6 @@ def process_photo(
             g_orig,
             g_merged,
             f_px,
-            image_lama=image_lama if active_inpainter == "sdxl" else None,
         )
 
     orig_splats = int(g_orig.mean_vectors.shape[1])
@@ -1556,22 +1473,31 @@ def process_photo(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("photo", type=Path, help="Input photo path")
-    ap.add_argument("-o", "--out", required=True, type=Path, help="Output .ply path")
+    ap.add_argument("photo", nargs="?", type=Path, help="Input photo path")
+    ap.add_argument("-o", "--out", default=None, type=Path, help="Output .ply path")
     ap.add_argument("--sharp-dir", type=Path, default=None, help="Path to ml-sharp checkout")
     ap.add_argument("--checkpoint", type=Path, default=None, help="Optional SHARP .pt path")
-    ap.add_argument("--lama-checkpoint", type=Path, default=None, help="Optional big-lama.pt path")
     ap.add_argument("--device", default="default", choices=("default", "cpu", "cuda", "mps"))
     ap.add_argument("--depth-ratio", type=float, default=1.15)
     ap.add_argument("--score-thresh", type=float, default=0.55)
     ap.add_argument("--dilate-px", type=int, default=9)
     ap.add_argument("--max-inpaint-size", type=int, default=1024)
-    ap.add_argument("--inpainter", default="auto", choices=("auto", "sdxl", "lama"))
     ap.add_argument("--sdxl-model", default=SDXL_INPAINT_MODEL_ID)
     ap.add_argument("--no-semantic", action="store_true", help="Disable Mask R-CNN")
     ap.add_argument("--debug-dir", type=Path, default=None, help="Write diagnostic PNGs here")
+    ap.add_argument(
+        "--download-only",
+        action="store_true",
+        help="Download/verify SDXL weights into HF_HOME and exit",
+    )
     args = ap.parse_args(argv)
 
+    if args.download_only:
+        snap = download_sdxl_weights(args.sdxl_model, args.device)
+        print(f"[inpaint] SDXL weights ready -> {snap}", flush=True)
+        return 0
+    if args.photo is None or args.out is None:
+        ap.error("photo and -o/--out are required unless --download-only is set")
     if not args.photo.is_file():
         ap.error(f"photo not found: {args.photo}")
     stats = process_photo(
@@ -1579,13 +1505,11 @@ def main(argv: list[str] | None = None) -> int:
         args.out,
         sharp_dir=args.sharp_dir,
         sharp_checkpoint=args.checkpoint,
-        lama_checkpoint=args.lama_checkpoint,
         device_name=args.device,
         depth_ratio=args.depth_ratio,
         score_thresh=args.score_thresh,
         dilate_px=args.dilate_px,
         max_inpaint_size=args.max_inpaint_size,
-        inpainter=args.inpainter,
         sdxl_model=args.sdxl_model,
         use_semantic=not args.no_semantic,
         debug_dir=args.debug_dir,

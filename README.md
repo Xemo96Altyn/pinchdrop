@@ -120,10 +120,14 @@ server instance or start with a free `--port` and use that port in the URL.
 
 Run `./start.sh --fill-occlusions` (Windows: `start.bat --fill-occlusions`) to fill hidden
 background regions behind foreground people or objects on new photo uploads. By default
-(`--fill-mode inpaint`), it masks occluders using semantic + depth detection, inpaints the
-background in 2D with Big-LaMa, runs a second ML-SHARP pass, and aligns the depth behind the
-original foreground. Use `--fill-mode extend --fill-radius 16` for the legacy lightweight splat
-extension without extra model weights. Existing scenes and custom pipelines are unchanged; see
+(`--fill-mode inpaint`), the first `--fill-occlusions` launch automatically installs
+`diffusers`, `transformers`, and `accelerate` into `library/.venv` and downloads the
+**SDXL Inpainting** weights (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`, ~6.5 GB)
+into `library/.cache/huggingface` inside the project folder. For each upload, it masks
+occluders using semantic + depth detection, inpaints the background in 2D with SDXL, runs a
+second ML-SHARP pass, and aligns the depth behind the original foreground. Use
+`--fill-mode extend --fill-radius 16` for the legacy lightweight splat extension without extra
+model weights. Existing scenes and custom pipelines are unchanged; see
 [the occlusion-fill documentation](docs/occlusion-fill.md) for details and standalone usage.
 
 ## Configuration

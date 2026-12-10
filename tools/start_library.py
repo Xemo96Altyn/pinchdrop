@@ -37,6 +37,8 @@ HF_HOME = os.path.join(CACHE, "huggingface")
 # shortcut: the default ML-SHARP checkpoint name; if Apple renames it, the old cache stays
 # where it is and the new model downloads into library/.cache.
 SHARP_MODEL = "sharp_2572gikvuh.pt"
+SDXL_PACKAGES = ("diffusers", "transformers", "accelerate")
+SDXL_MODEL_REPO_DIR = "models--diffusers--stable-diffusion-xl-1.0-inpainting-0.1"
 
 
 def venv_python() -> str:
@@ -195,6 +197,95 @@ def ensure_sharp(py: str, sharp_dir: str, yes: bool, reinstall: bool) -> str:
     return target
 
 
+def wants_sdxl_inpaint(extra: list[str]) -> bool:
+    if "--fill-occlusions" not in extra:
+        return False
+    mode = "inpaint"
+    i = 0
+    while i < len(extra):
+        arg = extra[i]
+        if arg == "--pipeline" or arg.startswith("--pipeline="):
+            return False
+        if arg == "--fill-mode" and i + 1 < len(extra):
+            mode = extra[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--fill-mode="):
+            mode = arg.split("=", 1)[1]
+        i += 1
+    return mode == "inpaint"
+
+
+def has_cached_sdxl_weights(hf_home: str, prefer_fp16: bool | None = None) -> bool:
+    snaps = os.path.join(hf_home, "hub", SDXL_MODEL_REPO_DIR, "snapshots")
+    if not os.path.isdir(snaps):
+        return False
+    configs = (
+        "model_index.json",
+        os.path.join("scheduler", "scheduler_config.json"),
+        os.path.join("unet", "config.json"),
+        os.path.join("vae", "config.json"),
+        os.path.join("text_encoder", "config.json"),
+        os.path.join("text_encoder_2", "config.json"),
+    )
+    fp16_weights = (
+        os.path.join("unet", "diffusion_pytorch_model.fp16.safetensors"),
+        os.path.join("vae", "diffusion_pytorch_model.fp16.safetensors"),
+        os.path.join("text_encoder", "model.fp16.safetensors"),
+        os.path.join("text_encoder_2", "model.fp16.safetensors"),
+    )
+    fp32_weights = (
+        os.path.join("unet", "diffusion_pytorch_model.safetensors"),
+        os.path.join("vae", "diffusion_pytorch_model.safetensors"),
+        os.path.join("text_encoder", "model.safetensors"),
+        os.path.join("text_encoder_2", "model.safetensors"),
+    )
+    weight_sets = (
+        (fp16_weights,) if prefer_fp16 is True
+        else (fp32_weights,) if prefer_fp16 is False
+        else (fp16_weights, fp32_weights)
+    )
+    for name in os.listdir(snaps):
+        snap = os.path.join(snaps, name)
+        if not os.path.isdir(snap):
+            continue
+        if not all(os.path.isfile(os.path.join(snap, rel)) for rel in configs):
+            continue
+        if any(all(os.path.isfile(os.path.join(snap, rel)) for rel in wset) for wset in weight_sets):
+            return True
+    return False
+
+
+def ensure_sdxl(py: str, env: dict[str, str], reinstall: bool = False) -> None:
+    pkgs_ready = subprocess.call(
+        [
+            py,
+            "-c",
+            "import importlib.util, sys; "
+            f"sys.exit(0 if all(importlib.util.find_spec(p) for p in {SDXL_PACKAGES!r}) else 1)",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) == 0
+    if reinstall or not pkgs_ready:
+        print("Installing SDXL inpainting dependencies (diffusers, transformers, accelerate) ...")
+        pip_install(py, list(SDXL_PACKAGES))
+
+    prefer_fp16 = subprocess.call(
+        [py, "-c", "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) == 0
+    if reinstall or not has_cached_sdxl_weights(HF_HOME, prefer_fp16=prefer_fp16):
+        os.makedirs(HF_HOME, exist_ok=True)
+        print(f"Downloading SDXL inpainting weights into {HF_HOME} ...")
+        subprocess.run(
+            [py, os.path.join(ROOT, "tools", "inpaint_scene.py"), "--download-only"],
+            env=env,
+            check=True,
+        )
+
+
 def lan_ip() -> str:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -230,6 +321,17 @@ def main() -> int:
         print(f"\nSetup failed: {e}")
         return 1
 
+    env = os.environ.copy()
+    env["TORCH_HOME"] = TORCH_HOME
+    env["HF_HOME"] = HF_HOME
+
+    if sharp and wants_sdxl_inpaint(extra):
+        try:
+            ensure_sdxl(py, env, reinstall=args.reinstall_sharp)
+        except subprocess.CalledProcessError as e:
+            print(f"\nSDXL setup failed: {e}")
+            return 1
+
     cmd = [py, os.path.join(ROOT, "tools", "library_server.py"),
            "--port", str(args.port), "--root", LIBRARY]
     if sharp:
@@ -247,9 +349,6 @@ def main() -> int:
     print()
     if not args.no_browser:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    env = os.environ.copy()
-    env["TORCH_HOME"] = TORCH_HOME
-    env["HF_HOME"] = HF_HOME
     try:
         return subprocess.call(cmd, env=env)
     except KeyboardInterrupt:

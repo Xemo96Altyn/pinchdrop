@@ -1,5 +1,6 @@
 """Unit tests for Variant B occlusion inpainting, depth alignment, and Gaussian merging."""
 import gc
+import os
 from pathlib import Path
 import tempfile
 from typing import NamedTuple
@@ -9,14 +10,15 @@ import numpy as np
 from plyfile import PlyData
 import torch
 
+import inpaint_scene
 from inpaint_scene import (
+    _prefill_masked_background,
     align_background_depth,
     attach_person_accessories,
     compute_context_crop,
     detect_depth_bridge_occluders,
     filter_semantic_masks_by_depth,
     merge_scene_gaussians,
-    pad_to_modulo,
     save_ply_fast,
 )
 import ply_to_splat
@@ -131,14 +133,22 @@ class InpaintSceneTests(unittest.TestCase):
         self.assertEqual(x0, 700 - 192)
         self.assertEqual(x1, 800)
 
-    def test_pad_to_modulo_roundtrip(self):
-        x = torch.randn(1, 3, 101, 73)
-        padded, orig_hw = pad_to_modulo(x, mod=8)
-        self.assertEqual(orig_hw, (101, 73))
-        self.assertEqual(padded.shape[2] % 8, 0)
-        self.assertEqual(padded.shape[3] % 8, 0)
-        recovered = padded[:, :, : orig_hw[0], : orig_hw[1]]
-        self.assertTrue(torch.allclose(recovered, x))
+    def test_prefill_masked_background_removes_foreground_and_preserves_unmasked(self):
+        img = np.full((64, 64, 3), (30, 140, 210), dtype=np.uint8)
+        mask = np.zeros((64, 64), dtype=bool)
+        mask[20:44, 22:42] = True
+        img[mask] = (240, 20, 20)
+
+        filled = _prefill_masked_background(img, mask)
+        self.assertTrue(np.array_equal(filled[~mask], img[~mask]))
+        self.assertLess(int(filled[mask][:, 0].max()), 60)
+        self.assertGreater(int(filled[mask][:, 2].min()), 180)
+
+    def test_project_cache_defaults_inside_library_cache(self):
+        expected = Path(__file__).resolve().parents[1] / "library" / ".cache"
+        self.assertEqual(inpaint_scene._PROJECT_CACHE, expected)
+        self.assertEqual(Path(os.environ["HF_HOME"]).parent, expected)
+        self.assertEqual(Path(os.environ["TORCH_HOME"]).parent, expected)
 
     def test_align_background_depth_recovers_plane_with_zero_seam(self):
         h, w = 128, 128
