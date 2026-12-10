@@ -118,13 +118,13 @@ server instance or start with a free `--port` and use that port in the URL.
 
 ### Experimental hidden-area fill
 
-Run `./start.sh --fill-occlusions` (Windows: `start.bat --fill-occlusions`) to extend
-background splats behind foreground depth edges for new photo uploads. It copies
-nearby background color and shape, rather than reconstructing unseen objects.
-The default is off; existing scenes and custom pipelines are unchanged. Use
-`--fill-radius 16` to reduce the extension distance if the result looks stretched.
-See [the feasibility notes and standalone converter](docs/occlusion-fill.md) for
-limitations and the route to generative scene completion.
+Run `./start.sh --fill-occlusions` (Windows: `start.bat --fill-occlusions`) to fill hidden
+background regions behind foreground people or objects on new photo uploads. By default
+(`--fill-mode inpaint`), it masks occluders using semantic + depth detection, inpaints the
+background in 2D with Big-LaMa, runs a second ML-SHARP pass, and aligns the depth behind the
+original foreground. Use `--fill-mode extend --fill-radius 16` for the legacy lightweight splat
+extension without extra model weights. Existing scenes and custom pipelines are unchanged; see
+[the occlusion-fill documentation](docs/occlusion-fill.md) for details and standalone usage.
 
 ## Configuration
 

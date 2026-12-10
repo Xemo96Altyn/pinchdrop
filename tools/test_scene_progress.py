@@ -1,5 +1,6 @@
 """Run with: python -m unittest discover -s tools -p 'test_*.py'."""
 import argparse
+from collections import deque
 import contextlib
 import io
 import json
@@ -50,10 +51,17 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(dict(next_run.stages)["Predicting 3D scene"], 60)
         self.assertFalse(reporter.thread.is_alive())
 
-    def test_fill_occlusions_adds_stage_after_conversion(self):
-        reporter = progress.SceneProgress("filled", "Filled scene", fill_occlusions=True)
+    def test_fill_occlusions_adds_stage_in_mode_order(self):
+        inpaint = progress.SceneProgress("filled", "Filled scene", fill_occlusions=True)
         self.assertEqual(
-            reporter.stages,
+            inpaint.stages,
+            [*progress.DEFAULT_STAGES[:2], ("Filling occlusions", 60.0),
+             *progress.DEFAULT_STAGES[2:]],
+        )
+        extend = progress.SceneProgress("filled", "Filled scene", fill_occlusions=True,
+                                        fill_mode="extend")
+        self.assertEqual(
+            extend.stages,
             [*progress.DEFAULT_STAGES[:3], ("Filling occlusions", 10.0),
              *progress.DEFAULT_STAGES[3:]],
         )
@@ -91,7 +99,8 @@ class WorkerProgressTests(unittest.TestCase):
         opts = argparse.Namespace(pipeline="", sharp_dir="", sharp_pythonpath="",
                                   tools_dir=str(Path(__file__).parent), max_splats=100,
                                   reveal_scale=0.86, mirror_x=True,
-                                  fill_occlusions=False, fill_radius=24)
+                                  fill_occlusions=False, fill_mode="inpaint",
+                                  fill_inpainter="auto", fill_radius=24)
         for context in (patch.object(server, "LIB", root.name, create=True),
                         patch.object(server, "OPTS", opts, create=True),
                         patch.object(server, "JOBS", {}), patch.object(server, "SCENES", {}),
@@ -154,10 +163,71 @@ class WorkerProgressTests(unittest.TestCase):
         for stage, _ in progress.DEFAULT_STAGES:
             self.assertIn(stage, output.getvalue())
 
-    def test_fill_occlusions_runs_before_build_and_reports_progress(self):
+    def test_fill_occlusions_inpaint_mode_runs_before_convert_and_reports_progress(self):
+        self.add_job("inpainted")
+        server.OPTS.sharp_dir = str(self.root)
+        server.OPTS.fill_occlusions = True
+        server.OPTS.fill_mode = "inpaint"
+        commands = []
+
+        def fake_run(cmd, log, **kwargs):
+            commands.append(cmd)
+            on_line = kwargs.get("on_line")
+            if cmd[1].endswith("inpaint_scene.py") and on_line is not None:
+                on_line("PROGRESS_STAGE: Filling occlusions")
+            target = Path(cmd[cmd.index("-o") + 1])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"placeholder output")
+            return 0
+
+        output = io.StringIO()
+        with patch.object(server, "run", side_effect=fake_run), contextlib.redirect_stdout(output):
+            server.worker("inpainted")
+
+        self.assertEqual(server.JOBS["inpainted"]["state"], "done")
+        expected_photo = str(self.root / "work/inpainted/in/photo.jpg")
+        expected_ply = str(self.root / "work/inpainted/out/photo.ply")
+        self.assertEqual(commands[0], [
+            sys.executable, str(Path(__file__).parent / "inpaint_scene.py"), expected_photo,
+            "-o", expected_ply, "--sharp-dir", str(self.root),
+        ])
+        self.assertTrue(commands[1][1].endswith("ply_to_splat.py"))
+        self.assertTrue(commands[2][1].endswith("pdsbuild.py"))
+        self.assertEqual(len(commands), 3)
+        progress_text = output.getvalue()
+        self.assertLess(progress_text.index("Predicting 3D scene"),
+                        progress_text.index("Filling occlusions"))
+        self.assertLess(progress_text.index("Filling occlusions"),
+                        progress_text.index("Converting splats"))
+        self.assertLess(progress_text.index("Converting splats"),
+                        progress_text.index("Building scene"))
+
+    def test_fill_occlusions_inpaint_failure_stops_before_convert(self):
+        self.add_job("inpaint-failed")
+        server.OPTS.sharp_dir = str(self.root)
+        server.OPTS.fill_occlusions = True
+        server.OPTS.fill_mode = "inpaint"
+        commands = []
+
+        def fake_run(cmd, log, **kwargs):
+            commands.append(cmd)
+            if cmd[1].endswith("inpaint_scene.py"):
+                return 1
+            self.fail("ply_to_splat must not run when inpainting fails")
+
+        output = io.StringIO()
+        with patch.object(server, "run", side_effect=fake_run), contextlib.redirect_stdout(output):
+            server.worker("inpaint-failed")
+
+        self.assertEqual(server.JOBS["inpaint-failed"]["state"], "error")
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0][1].endswith("inpaint_scene.py"))
+
+    def test_fill_occlusions_extend_mode_runs_before_build_and_reports_progress(self):
         self.add_job("filled")
         server.OPTS.sharp_dir = str(self.root)
         server.OPTS.fill_occlusions = True
+        server.OPTS.fill_mode = "extend"
         server.OPTS.fill_radius = 37
         commands = []
 
@@ -190,10 +260,11 @@ class WorkerProgressTests(unittest.TestCase):
         self.assertLess(progress_text.index("Filling occlusions"),
                         progress_text.index("Building scene"))
 
-    def test_fill_occlusions_failure_stops_before_build(self):
+    def test_fill_occlusions_extend_failure_stops_before_build(self):
         self.add_job("fill-failed")
         server.OPTS.sharp_dir = str(self.root)
         server.OPTS.fill_occlusions = True
+        server.OPTS.fill_mode = "extend"
         commands = []
 
         def fake_run(cmd, log, **kwargs):
@@ -255,6 +326,66 @@ class WorkerProgressTests(unittest.TestCase):
         self.assertEqual(server.JOBS["broken"]["state"], "error")
         self.assertIn("finished", server.JOBS["broken"])
         self.assertIn("FAILED | exception: no thread", output.getvalue())
+
+    def test_run_handles_utf8_subprocess_output_with_unicode_blocks(self):
+        log = []
+        lines = []
+        script = "import sys; sys.stdout.buffer.write('100%|██████████| done\\n'.encode('utf-8'))"
+        rc = server.run([sys.executable, "-c", script], log, on_line=lines.append)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("100%|" in line for line in lines))
+
+    def test_enqueue_job_runs_queued_photos_sequentially_even_after_failure(self):
+        for sid in ("first", "second", "third"):
+            self.add_job(sid)
+
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        order = []
+        active = 0
+        max_active = 0
+        count_lock = threading.Lock()
+
+        def fake_pipeline(photo, sid, title, log, reporter):
+            nonlocal active, max_active
+            with count_lock:
+                active += 1
+                max_active = max(max_active, active)
+                order.append(sid)
+            try:
+                if sid == "first":
+                    first_entered.set()
+                    self.assertTrue(release_first.wait(timeout=5))
+                return sid != "second"
+            finally:
+                with count_lock:
+                    active -= 1
+
+        with patch.object(server, "JOB_QUEUE", deque()), \
+                patch.object(server, "_QUEUE_WORKER", None), \
+                patch.object(server, "pipeline", side_effect=fake_pipeline), \
+                contextlib.redirect_stdout(io.StringIO()):
+            server.enqueue_job("first")
+            self.assertTrue(first_entered.wait(timeout=5))
+            server.enqueue_job("second")
+            server.enqueue_job("third")
+
+            with server.STATE_LOCK:
+                self.assertEqual(server.JOBS["first"]["state"], "running")
+                self.assertEqual(server.JOBS["second"]["state"], "queued")
+                self.assertEqual(server.JOBS["third"]["state"], "queued")
+
+            release_first.set()
+            worker_thread = server._QUEUE_WORKER
+            self.assertIsNotNone(worker_thread)
+            worker_thread.join(timeout=5)
+            self.assertFalse(worker_thread.is_alive())
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(order, ["first", "second", "third"])
+        self.assertEqual(server.JOBS["first"]["state"], "done")
+        self.assertEqual(server.JOBS["second"]["state"], "error")
+        self.assertEqual(server.JOBS["third"]["state"], "done")
 
 
 if __name__ == "__main__":

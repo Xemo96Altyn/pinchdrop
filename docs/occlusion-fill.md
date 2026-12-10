@@ -1,71 +1,100 @@
 # Filling hidden areas in single-photo splat scenes
 
-## Feasibility
+## Overview
 
-There are two distinct goals:
+When viewing a single-photo 3D Gaussian splat scene in a VR headset, moving your head exposes
+background regions that were occluded by foreground people or objects in the original photo.
 
-- **Gap cover:** extend nearby background geometry and appearance behind a foreground
-  object. This is inexpensive, works with the existing PDS format and Quest renderer,
-  and can hide some disocclusion holes during small head movements. It cannot invent
-  the missing structure correctly.
-- **Plausible scene completion:** generate unseen texture and geometry, align their
-  depth with the observed scene, and check consistency from multiple viewpoints.
-  This is a separate, substantially heavier generation pipeline. A single photo
-  cannot establish what was actually behind a person or object; additional photos
-  would provide real reconstruction evidence rather than guesses.
+PinchDrop offers two opt-in fill modes behind `--fill-occlusions`, both running on the library PC
+and producing standard `.pds` scenes for the Quest renderer:
 
-SHARP already predicts two Gaussian layers: one for visible surfaces and another
-that may represent occluded regions and view-dependent effects. Its paper describes
-perceptual supervision encouraging plausible inpainting, but targets **nearby views**,
-not walking around the photographed objects. Preserve this existing rear layer
-rather than painting a second copy over it.
+1. **`--fill-mode inpaint` (default):** Context-aware 2D background inpainting + 2nd ML-SHARP pass
+   + disparity alignment (`tools/inpaint_scene.py`). Reconstructs plausible background texture and
+   3D geometry behind foreground objects.
+2. **`--fill-mode extend` (legacy):** Fast local splat propagation (`tools/fill_splats.py`). Extends
+   neighboring background splats behind depth discontinuities with no additional neural models.
 
-Sources: [SHARP paper, sections 3.2, 3.4, A.3 and D.6](https://arxiv.org/html/2512.10685v1),
-[SHARP coordinate convention and CLI](https://github.com/apple-aiml-research/ml-sharp).
+---
 
-## Implemented experiment: local background extension
+## Context-aware completion (`--fill-mode inpaint`)
 
-`tools/fill_splats.py` is an opt-in NumPy-only preprocessing pass, between PLY
-conversion and PDS building. It uses the capture-camera origin and OpenCV axes
-(X right, Y down, Z forward), as produced by SHARP. It is **not appropriate for an
-arbitrary world-space PLY** unless that scene is first transformed to camera space.
+`tools/inpaint_scene.py` orchestrates the following stages:
 
-The pass:
+1. **Pass 1 (`ML-SHARP`):** Predicts the original 3D Gaussians and Layer 0 metric depth (`768×768`).
+2. **Hybrid occluder mask:**
+   - **Semantic instances (`Mask R-CNN v2`):** When a foreground person is detected, masks the
+     person plus touching carried/held accessories (`attach_person_accessories`), validates both
+     depth ratio and minimum VR parallax (`Δ(1/z)`), excludes the bottom 20% of each bounding
+     box so standing feet on a floor stay accepted, and snaps upper/side edges to sharp depth
+     boundaries. When no person is detected, falls back to non-person semantic occluders with a
+     stricter parallax threshold plus bidirectional depth-bridge detection.
+   - **Bidirectional depth-bridge scan:** On non-person scenes, detects non-semantic foreground
+     occluders (pillars, trees, poles, statues) flanked by sharp bilateral parallax jumps, closes
+     interior gaps via depth-consistent region growing, and ignores distant buildings/sky and
+     smooth floors/walls.
+   - The mask is dilated by 9 px on the `768×768` grid (with bottom-border extension for
+     shoe/foot coverage) to cover silhouette halos.
+3. **2D background inpainting (`Big-LaMa` → `SDXL-Inpaint`):**
+   - **Coarse fill (`Big-LaMa`):** Removes the foreground cleanly with zero trace of the object.
+   - **Sharp refinement (`--inpainter auto` on CUDA / `--inpainter sdxl`):** Crops a padded
+     context region around the mask and refines the LaMa base using
+     `diffusers/stable-diffusion-xl-1.0-inpainting-0.1` (`strength=0.78`) for sharp,
+     photorealistic background textures. Pass `--inpainter lama` (or run on CPU) for the fast
+     LaMa-only fill. Pixels outside the mask stay 100% original.
+4. **Pass 2 (`ML-SHARP`):** Predicts clean background Gaussians from the inpainted RGB image using
+   the exact same focal length `f_px`.
+5. **Two-stage disparity alignment (`1/z`):**
+   - Fits a robust Huber-IRLS affine transform per component (around a dilated ring) to match
+     SHARP's global scale shift when foreground objects are removed.
+   - Solves a 2D discrete Laplace equation on the boundary residuals (`∇²u = 0`) so pass-2
+     disparity meets pass-1 seamlessly along the entire mask border.
+6. **Ray-consistent compositing:** Keeps pass-1 Layer 0 and solid surface Layer 1 intact on the
+   foreground and visible scene (dropping only silhouette-cliff edge floaters, near-transparent
+   noise `< 0.03`, and blurry rear Layer 1 behind the occluder), adds dual-layer surface pass-2
+   background splats strictly behind the foreground with a 4 px feathered collar, and applies a
+   coverage-preserving dilution scale compensation to pass-1 splats so random budget thinning
+   preserves foreground solidity.
 
-1. Builds a center-sampled angular grid from `x/z, y/z`, ignoring very transparent,
-   invalid, behind-camera and extreme outlier samples for analysis only.
-2. Finds foreground/background depth discontinuities, requiring a background depth
-   greater than the foreground by the configured ratio. Donors need neighboring
-   depth support, so an isolated distant splat cannot seed a fill.
-3. Propagates original background splats a bounded distance into occupied foreground
-   cells, at the background donor's depth. It does not fill empty image borders.
-4. Copies donor color, alpha and rotation, and keeps its scale or grows it by at most
-   a factor of two to reduce grid gaps. Existing records remain byte-for-byte intact
-   in the intermediate `.splat`; cells with an existing deeper layer are not duplicated.
-5. Limits the number of additions. The normal PDS splat budget still applies, so
-   subsequent random thinning can remove both original and added splats.
+### Model weights & licenses
 
-This is a heuristic cover, not semantic person detection or 3D reconstruction.
-It can stretch texture, propagate the wrong side of an edge, miss sparse backgrounds,
-or leave holes behind wide objects. The angular grid is not calibrated image pixels;
-its center-only sampling is approximate and does not measure full Gaussian coverage.
-Translucent foregrounds may change appearance when more background is added.
-Larger radii trade fewer holes for more invented flat background. Leave it off until
-the result has been inspected for the intended photo and head-motion range.
+- **Apple ML-SHARP** (`sharp_2572gikvuh.pt`): Apple noncommercial research license.
+- **Big-LaMa** (`big-lama.pt`, ~200 MB, Apache 2.0): downloaded on first `--fill-occlusions` run
+  from `simple-lama-inpainting` releases into `$TORCH_HOME/checkpoints/big-lama.pt`
+  (`library/.cache/torch` when launched via `start.bat` / `start.sh`).
+- **Torchvision Mask R-CNN ResNet50-FPN v2** (BSD-3-Clause): cached in `$TORCH_HOME/checkpoints/`.
+- **SDXL Inpainting** (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`, OpenRAIL++): cached in
+  `$HF_HOME` (`library/.cache/huggingface`) when running `--inpainter auto`/`sdxl` on CUDA.
 
 ### Usage
 
-Enable it for newly uploaded photos; existing scenes and custom `--pipeline`
-generators are unchanged:
+Enable it for newly uploaded photos; existing scenes and custom `--pipeline` generators are unchanged:
 
 ```bash
 ./start.sh --fill-occlusions
 # Windows: start.bat --fill-occlusions
-# Optional extension distance, in angular-grid steps:
-./start.sh --fill-occlusions --fill-radius 16
+
+# Legacy lightweight splat extension instead of inpainting:
+./start.sh --fill-occlusions --fill-mode extend --fill-radius 16
 ```
 
-Or process an existing camera-space `.splat` without changing the source:
+Run standalone with diagnostic previews (`01_original.png` .. `05_novel_view_compare.png`):
+
+```bash
+python3 tools/inpaint_scene.py photo.jpg -o scene.ply \
+  --sharp-dir vendor/ml-sharp --debug-dir debug_out
+python3 tools/ply_to_splat.py scene.ply -o scene.splat --min-depth 0.3
+python3 tools/pdsbuild.py build scene.splat -o scene.pds --max-splats 600000 --thinning random
+```
+
+---
+
+## Legacy mode: local background extension (`tools/fill_splats.py`)
+
+`tools/fill_splats.py` is a NumPy-only pass between `.splat` conversion and `pdsbuild.py` that
+propagates nearby background splats along a `512×512` projection grid in camera space (OpenCV
+axes, capture camera at origin looking along `+Z`).
+
+Standalone CLI:
 
 ```bash
 python3 tools/fill_splats.py scene.splat -o scene.filled.splat \
@@ -73,26 +102,10 @@ python3 tools/fill_splats.py scene.splat -o scene.filled.splat \
 python3 tools/pdsbuild.py build scene.filled.splat -o scene.pds --max-splats 600000
 ```
 
-Run the tool tests with NumPy installed (already required by the photo pipeline):
+## Tests
+
+Run all tool tests from the repository root:
 
 ```bash
 python3 -m unittest discover -s tools -p 'test_*.py'
 ```
-
-Automated tests cover depth separation, preservation of source attributes and native
-rear layers, bounded propagation, empty-region safety, malformed files, and pipeline
-integration. These are not proof of perceptual quality on a headset.
-
-## Route to more complete reconstruction
-
-The next substantial approach would be masked background RGB inpainting plus
-background depth completion, followed by conversion to a separate splat layer.
-That layer must be aligned to SHARP's metric depth and composited behind the original
-foreground; simply predicting another full scene and concatenating it would duplicate
-surfaces and can produce incompatible depth scales. Novel-view renders should guide
-refinement so different eye positions do not reveal inconsistent hallucinations.
-
-Keep this work on the library PC, with the completed result sent to Quest as ordinary
-PDS splats. Model choice, licensing, download size, inference hardware and visual
-evaluation remain open; this experiment does not add a generative model or claim
-full reconstruction.

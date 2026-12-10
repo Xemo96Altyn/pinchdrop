@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -46,6 +47,8 @@ from scene_progress import SceneProgress
 STATE_LOCK = threading.Lock()
 BUNDLED: set[str] = set()   # ids that ship inside the APK; deleting those hides them, never removes files
 JOBS: dict[str, dict] = {}
+JOB_QUEUE: deque[str] = deque()
+_QUEUE_WORKER: threading.Thread | None = None
 SCENES: dict[str, dict] = {}
 OPTS: argparse.Namespace
 LIB = ""
@@ -131,14 +134,59 @@ def refresh() -> None:
 
 # ----------------------------------------------------------------------------- pipeline
 
-def run(cmd: list[str], log: list[str], cwd: str | None = None) -> int:
+def run(cmd: list[str], log: list[str], cwd: str | None = None,
+        on_line: object | None = None) -> int:
     log.append("$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
     env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     if OPTS.sharp_pythonpath:
         env["PYTHONPATH"] = OPTS.sharp_pythonpath + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if on_line is not None:
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                cwd=cwd, env=env, bufsize=1)
+        except OSError as e:
+            log.append(f"failed to start: {e}")
+            return 1
+        timed_out = threading.Event()
+
+        def _kill_on_timeout() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(1800, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        tail: deque[str] = deque(maxlen=12)
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                tail.append(line)
+                on_line(line)
+            rc = proc.wait()
+        except OSError as e:
+            log.append(f"failed while running: {e}")
+            return 1
+        finally:
+            timer.cancel()
+        for line in tail:
+            log.append("  " + line)
+        if timed_out.is_set():
+            log.append("timed out after 1800s")
+            return 1
+        return rc
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, cwd=cwd, env=env)
+        p = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=1800, cwd=cwd, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         log.append(f"failed to start: {e}")
         return 1
@@ -175,16 +223,53 @@ def pipeline(photo: str, sid: str, title: str, log: list[str],
     if not OPTS.sharp_dir:
         log.append("[pipeline] no --sharp-dir given, skipping SHARP")
         return False
-    # Same invocation that produced the shipped scenes: sharp's CLI with the checkout as cwd, so its
-    # package resolves, plus the gsplat stub on PYTHONPATH when the host keeps one (prediction does not
-    # render, but the module is imported at load).
-    code = ("import sys; from sharp.cli import main_cli; "
-            "sys.argv = ['sharp', 'predict', '-i', %r, '-o', %r]; main_cli()" % (indir, outdir))
-    if progress:
-        progress.stage("Predicting 3D scene")
-    if run([py, "-c", code], log, cwd=OPTS.sharp_dir) != 0:
-        log.append("[pipeline] sharp predict failed")
-        return False
+    fill_occlusions = getattr(OPTS, "fill_occlusions", False)
+    fill_mode = getattr(OPTS, "fill_mode", "inpaint")
+    if fill_occlusions and fill_mode == "inpaint":
+        if progress:
+            progress.stage("Predicting 3D scene")
+        inpaint_ply = os.path.join(outdir, "photo.ply")
+
+        def _on_inpaint_line(line: str) -> None:
+            if progress and line.startswith("PROGRESS_STAGE: Filling occlusions"):
+                progress.stage("Filling occlusions")
+
+        inpaint_cmd = [
+            py,
+            os.path.join(OPTS.tools_dir, "inpaint_scene.py"),
+            os.path.join(indir, "photo.jpg"),
+            "-o",
+            inpaint_ply,
+            "--sharp-dir",
+            OPTS.sharp_dir,
+        ]
+        fill_inpainter = getattr(OPTS, "fill_inpainter", "auto")
+        if fill_inpainter != "auto":
+            inpaint_cmd += ["--inpainter", fill_inpainter]
+
+        if run(inpaint_cmd, log, on_line=_on_inpaint_line) != 0:
+            detail = ""
+            for entry in reversed(log):
+                s = entry.strip()
+                if s and not s.startswith("$ "):
+                    detail = s
+                    break
+            log.append(f"[pipeline] occlusion inpainting failed: {detail}" if detail
+                       else "[pipeline] occlusion inpainting failed")
+            return False
+        if progress:
+            progress.stage("Filling occlusions")
+    else:
+        # Same invocation that produced the shipped scenes: sharp's CLI with the checkout as cwd, so its
+        # package resolves, plus the gsplat stub on PYTHONPATH when the host keeps one (prediction does not
+        # render, but the module is imported at load).
+        code = ("import sys; from sharp.cli import main_cli; "
+                "sys.argv = ['sharp', 'predict', '-i', %r, '-o', %r]; main_cli()" % (indir, outdir))
+        if progress:
+            progress.stage("Predicting 3D scene")
+        if run([py, "-c", code], log, cwd=OPTS.sharp_dir) != 0:
+            log.append("[pipeline] sharp predict failed")
+            return False
 
     ply = None
     for name in sorted(os.listdir(outdir), key=lambda n: os.path.getsize(os.path.join(outdir, n)) if n.endswith(".ply") else 0, reverse=True):
@@ -202,7 +287,7 @@ def pipeline(photo: str, sid: str, title: str, log: list[str],
             "--min-depth", "0.3"], log) != 0:
         return False
     splat_for_build = splat
-    if getattr(OPTS, "fill_occlusions", False):
+    if fill_occlusions and fill_mode == "extend":
         filled_splat = os.path.join(work, sid + ".filled.splat")
         if progress:
             progress.stage("Filling occlusions")
@@ -238,7 +323,8 @@ def pipeline(photo: str, sid: str, title: str, log: list[str],
 def worker(sid: str) -> None:
     job = JOBS[sid]
     progress = SceneProgress(sid, job["title"], custom=bool(OPTS.pipeline),
-                             fill_occlusions=getattr(OPTS, "fill_occlusions", False))
+                             fill_occlusions=getattr(OPTS, "fill_occlusions", False),
+                             fill_mode=getattr(OPTS, "fill_mode", "inpaint"))
     with STATE_LOCK:
         job["state"] = "running"
         job["started"] = time.time()
@@ -271,6 +357,31 @@ def worker(sid: str) -> None:
             job["state"] = "done" if ok else "error"
             job["finished"] = time.time()
         progress.finish(ok, job["log"][-1] if job["log"] else "generation failed")
+
+
+def _queue_loop() -> None:
+    global _QUEUE_WORKER
+    while True:
+        with STATE_LOCK:
+            if not JOB_QUEUE:
+                _QUEUE_WORKER = None
+                return
+            sid = JOB_QUEUE.popleft()
+            if sid not in JOBS:
+                continue
+        try:
+            worker(sid)
+        except Exception:  # noqa: BLE001 - keep draining remaining queued jobs
+            pass
+
+
+def enqueue_job(sid: str) -> None:
+    global _QUEUE_WORKER
+    with STATE_LOCK:
+        JOB_QUEUE.append(sid)
+        if _QUEUE_WORKER is None or not _QUEUE_WORKER.is_alive():
+            _QUEUE_WORKER = threading.Thread(target=_queue_loop, name="scene-queue", daemon=True)
+            _QUEUE_WORKER.start()
 
 
 # ----------------------------------------------------------------------------- http
@@ -2057,7 +2168,7 @@ class Handler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             JOBS[sid] = {"id": sid, "title": title or sid, "photo": stored, "state": "queued",
                          "log": ["queued"], "created": time.time()}
-        threading.Thread(target=worker, args=(sid,), daemon=True).start()
+        enqueue_job(sid)
         if "application/json" in self.headers.get("Accept", ""):
             self.send_json({"ok": True, "id": sid, "title": title or sid})
             return
@@ -2147,9 +2258,14 @@ def main() -> int:
     ap.add_argument("--tools-dir", default=os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--max-splats", type=int, default=600000)
     ap.add_argument("--fill-occlusions", action="store_true",
-                    help="fill occluded areas in generated splats before building the scene")
+                    help="fill occluded areas behind foreground objects before building the scene")
+    ap.add_argument("--fill-mode", choices=("inpaint", "extend"), default="inpaint",
+                    help="inpaint: context-aware LaMa/SDXL + 2-pass SHARP (default); "
+                         "extend: legacy lightweight splat extension")
+    ap.add_argument("--fill-inpainter", choices=("auto", "sdxl", "lama"), default="auto",
+                    help="2D inpainter backend for --fill-mode inpaint (auto uses SDXL on CUDA)")
     ap.add_argument("--fill-radius", type=int, choices=range(1, 129), default=24,
-                    help="neighborhood radius for --fill-occlusions (1..128)")
+                    help="neighborhood radius for --fill-mode extend (1..128)")
     ap.add_argument("--reveal-scale", type=float, default=0.86)
     ap.add_argument("--mirror-x", action="store_true", default=True)
     ap.add_argument("--seed-dir", default="",

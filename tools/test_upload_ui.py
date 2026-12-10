@@ -1,5 +1,6 @@
 """Run with: python -m unittest discover -s tools -p 'test_*.py'."""
 import argparse
+from collections import deque
 import http.client
 import json
 import os
@@ -40,6 +41,8 @@ class UploadUiTests(unittest.TestCase):
             patch.object(server, "OPTS", opts, create=True),
             patch.object(server, "BUNDLED", {"demo"}),
             patch.object(server, "JOBS", {}),
+            patch.object(server, "JOB_QUEUE", deque()),
+            patch.object(server, "_QUEUE_WORKER", None),
             patch.object(server, "SCENES", {}),
         ):
             ctx.start()
@@ -132,3 +135,6 @@ class UploadUiTests(unittest.TestCase):
             status, resp_headers, _ = self._request("POST", "/upload", body=payload, headers=headers)
             self.assertEqual(status, 303)
             self.assertEqual(resp_headers.get("Location"), "/")
+            t = server._QUEUE_WORKER
+            if t is not None:
+                t.join(timeout=5)

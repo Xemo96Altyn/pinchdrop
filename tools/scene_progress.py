@@ -32,13 +32,18 @@ class SceneProgress:
     INTERVAL_SECONDS = 5.0
 
     def __init__(self, sid: str, title: str, *, custom: bool = False,
-                 fill_occlusions: bool = False):
+                 fill_occlusions: bool = False, fill_mode: str = "inpaint"):
         self.label = _console_text(f"{sid} | {title}")
         stages = list(CUSTOM_STAGES if custom else DEFAULT_STAGES)
         if fill_occlusions and not custom:
-            fill_index = next(i for i, (name, _) in enumerate(stages)
-                              if name == "Converting splats") + 1
-            stages.insert(fill_index, ("Filling occlusions", 10.0))
+            if fill_mode == "extend":
+                fill_index = next(i for i, (name, _) in enumerate(stages)
+                                  if name == "Converting splats") + 1
+                stages.insert(fill_index, ("Filling occlusions", 10.0))
+            else:
+                fill_index = next(i for i, (name, _) in enumerate(stages)
+                                  if name == "Predicting 3D scene") + 1
+                stages.insert(fill_index, ("Filling occlusions", 60.0))
         with _TIMINGS_LOCK:
             self.stages = [(name, _TIMINGS.get(name, estimate)) for name, estimate in stages]
         self.index = 0
