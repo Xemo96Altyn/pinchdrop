@@ -687,4 +687,262 @@ namespace PinchDrop.Core
             }
         }
     }
+
+    /// <summary>
+    /// World-space scene translation state machine. Holding a pinch with the right hand clutches
+    /// movement; literal 3D world-space motion of the left hand translates the active scene 1:1
+    /// along X/Y/Z without changing rotation or scale.
+    /// </summary>
+    public sealed class SceneMover
+    {
+        public float PinchIn = 0.015f;
+        public float PinchOut = 0.038f;
+        public float Gain = 1.0f;
+        public float SmoothSeconds = 0.03f;
+        public float LostGraceSeconds = 0.25f;
+        public float MinHeadDistance = 0.16f;
+        public float MaxStepMeters = 0.35f;
+
+        public Vec3 TargetOffset { get; private set; }
+        public Vec3 Offset { get; private set; }
+        public bool IsActive { get; private set; }
+        public bool IsDriving => IsActive && _hasLeftAnchor;
+
+        bool _armed;
+        bool _hasLeftAnchor;
+        Vec3 _lastLeft;
+        float _rightLostSeconds;
+
+        public void Reset()
+        {
+            TargetOffset = Vec3.Zero;
+            Offset = Vec3.Zero;
+            IsActive = false;
+            _armed = false;
+            _hasLeftAnchor = false;
+            _lastLeft = Vec3.Zero;
+            _rightLostSeconds = 0f;
+        }
+
+        public void ResetOffset()
+        {
+            TargetOffset = Vec3.Zero;
+            Offset = Vec3.Zero;
+            _hasLeftAnchor = false;
+        }
+
+        public void Nudge(Vec3 delta)
+        {
+            if (!IsFinite(delta)) return;
+            TargetOffset += delta;
+            Offset += delta;
+        }
+
+        public void Step(bool canMove, PinchSample? rightHand, bool rightBlocked,
+                         Vec3? leftAnchor, bool leftBlocked, Vec3 headPos, float dt,
+                         out bool engagedEdge, out bool releasedEdge)
+        {
+            float safeDt = (float.IsNaN(dt) || float.IsInfinity(dt) || dt < 0f) ? 0f : dt;
+            float pinchOut = Math.Max(PinchIn + 0.015f, PinchOut);
+            bool wasActive = IsActive;
+
+            if (!canMove)
+            {
+                IsActive = false;
+                _armed = false;
+                _hasLeftAnchor = false;
+                _rightLostSeconds = 0f;
+                engagedEdge = false;
+                releasedEdge = wasActive;
+                AdvanceSmoothing(safeDt);
+                return;
+            }
+
+            bool hasRightGap = rightHand.HasValue && rightHand.Value.Gap.HasValue;
+            float rightGap = hasRightGap ? rightHand.Value.Gap.Value : 0f;
+
+            if (IsActive)
+            {
+                if (!hasRightGap)
+                {
+                    _rightLostSeconds += safeDt;
+                    if (_rightLostSeconds > LostGraceSeconds)
+                    {
+                        IsActive = false;
+                        _hasLeftAnchor = false;
+                        _rightLostSeconds = 0f;
+                    }
+                }
+                else if (rightGap >= pinchOut)
+                {
+                    IsActive = false;
+                    _armed = true;
+                    _hasLeftAnchor = false;
+                    _rightLostSeconds = 0f;
+                }
+                else
+                {
+                    _rightLostSeconds = 0f;
+                }
+            }
+            else
+            {
+                _rightLostSeconds = 0f;
+                if (hasRightGap && rightGap >= pinchOut)
+                {
+                    _armed = true;
+                }
+                else if (hasRightGap && rightGap <= PinchIn && _armed && !rightBlocked && !leftBlocked)
+                {
+                    bool farEnough = MinHeadDistance <= 0f || !IsFinite(headPos) || !IsFinite(rightHand.Value.Center)
+                        || Vec3.Distance(rightHand.Value.Center, headPos) >= MinHeadDistance;
+                    if (farEnough)
+                    {
+                        IsActive = true;
+                        _armed = false;
+                        _hasLeftAnchor = false;
+                    }
+                }
+            }
+
+            engagedEdge = !wasActive && IsActive;
+            releasedEdge = wasActive && !IsActive;
+
+            if (IsActive)
+            {
+                if (leftAnchor.HasValue && IsFinite(leftAnchor.Value))
+                {
+                    Vec3 curLeft = leftAnchor.Value;
+                    if (_hasLeftAnchor)
+                    {
+                        Vec3 delta = curLeft - _lastLeft;
+                        if (MaxStepMeters <= 0f || delta.Length <= MaxStepMeters)
+                        {
+                            float gain = Gain > 0f ? Gain : 1f;
+                            TargetOffset += delta * gain;
+                        }
+                    }
+                    _lastLeft = curLeft;
+                    _hasLeftAnchor = true;
+                }
+                else
+                {
+                    _hasLeftAnchor = false;
+                }
+            }
+
+            AdvanceSmoothing(safeDt);
+        }
+
+        void AdvanceSmoothing(float dt)
+        {
+            if (SmoothSeconds <= 1e-4f || dt <= 0f)
+            {
+                Offset = TargetOffset;
+                return;
+            }
+            float alpha = 1f - (float)Math.Exp(-dt / SmoothSeconds);
+            Vec3 next = Vec3.Lerp(Offset, TargetOffset, alpha);
+            Offset = Vec3.Distance(next, TargetOffset) < 1e-5f ? TargetOffset : next;
+        }
+
+        static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+        static bool IsFinite(Vec3 v) => IsFinite(v.X) && IsFinite(v.Y) && IsFinite(v.Z);
+    }
+
+    /// <summary>
+    /// Adaptive scene LOD helper: compresses distance bands for compact scenes and regulates the
+    /// shader keep probability in a smooth closed loop so drawn splats stay near the mobile GPU budget.
+    /// </summary>
+    public sealed class SplatBudgetController
+    {
+        public int TargetSplats = 300000;
+        public float MinKeep = 0.25f;
+        public float TauDown = 0.16f;
+        public float TauUp = 0.35f;
+        public float DeadbandLow = 0.90f;
+        public float DeadbandHigh = 1.05f;
+
+        public float Keep { get; private set; } = 1f;
+        public float DesiredKeep { get; private set; } = 1f;
+
+        int _lastGeneration;
+
+        public void Reset()
+        {
+            Keep = 1f;
+            DesiredKeep = 1f;
+            _lastGeneration = 0;
+        }
+
+        public static void ComputeSceneLodBands(List<float> positiveDepths, float maxNear, float maxMid,
+                                                  out float effNear, out float effMid)
+        {
+            float safeMaxMid = Math.Max(maxNear + 0.1f, maxMid);
+            if (positiveDepths == null || positiveDepths.Count < 8)
+            {
+                effNear = maxNear;
+                effMid = safeMaxMid;
+                return;
+            }
+
+            positiveDepths.Sort();
+            int n = positiveDepths.Count;
+            float p35 = positiveDepths[(int)((n - 1) * 0.35f)];
+            float p80 = positiveDepths[(int)((n - 1) * 0.80f)];
+
+            effNear = Math.Min(maxNear, Math.Max(1.65f, p35));
+            effMid = Math.Min(safeMaxMid, Math.Max(effNear + 0.45f, p80));
+            if (effMid < effNear + 0.1f) effMid = effNear + 0.1f;
+        }
+
+        public float Step(bool active, uint binnedSplats, float submittedKeep, int submittedGpuStride,
+                          int readbackGeneration, float dt)
+        {
+            float minKeep = Math.Max(0.05f, Math.Min(1f, MinKeep));
+            float safeDt = (float.IsNaN(dt) || float.IsInfinity(dt) || dt < 0f) ? 0f : dt;
+
+            if (!active || TargetSplats <= 0)
+            {
+                DesiredKeep = 1f;
+                return AdvanceKeep(safeDt, minKeep, TauUp);
+            }
+
+            if (readbackGeneration != _lastGeneration)
+            {
+                _lastGeneration = readbackGeneration;
+                if (submittedGpuStride <= 1)
+                {
+                    if (binnedSplats == 0u)
+                    {
+                        DesiredKeep = 1f;
+                    }
+                    else if (binnedSplats > TargetSplats * DeadbandHigh ||
+                             (DesiredKeep < 0.999f && binnedSplats < TargetSplats * DeadbandLow))
+                    {
+                        float prev = Math.Max(minKeep, Math.Min(1f, submittedKeep));
+                        float next = prev * ((float)TargetSplats / (float)binnedSplats);
+                        DesiredKeep = Math.Max(minKeep, Math.Min(1f, next));
+                    }
+                }
+            }
+
+            float tau = DesiredKeep < Keep ? TauDown : TauUp;
+            return AdvanceKeep(safeDt, minKeep, tau);
+        }
+
+        float AdvanceKeep(float dt, float minKeep, float tau)
+        {
+            if (dt <= 0f || tau <= 1e-4f)
+            {
+                Keep = Math.Max(minKeep, Math.Min(1f, DesiredKeep));
+                return Keep;
+            }
+            float alpha = 1f - (float)Math.Exp(-dt / tau);
+            float next = Keep + (DesiredKeep - Keep) * alpha;
+            if (Math.Abs(next - DesiredKeep) < 1e-4f) next = DesiredKeep;
+            Keep = Math.Max(minKeep, Math.Min(1f, next));
+            return Keep;
+        }
+    }
 }

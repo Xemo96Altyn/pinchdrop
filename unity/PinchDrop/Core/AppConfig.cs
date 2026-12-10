@@ -112,6 +112,24 @@ namespace PinchDrop.Core
         public string DebugCaptureStandoffs = "1.5,1.0,0.5,0.3";         // extra steps above lodMidStride / 2x above lodFarStride
         /// <summary>Hard bound for the stick-driven floor calibration, in metres either way.</summary>
         public float FloorNudgeMax = 0.5f;
+        /// <summary>World-space scene translation gain when moving the scene with the left hand (1.0 = 1:1).</summary>
+        public float SceneMoveGain = 1.0f;
+        /// <summary>Low-pass smoothing time constant for left-hand scene movement, seconds (0 = instant).</summary>
+        public float SceneMoveSmoothSeconds = 0.03f;
+        /// <summary>Closed-loop target for binned/drawn splats (0 disables budget cap).</summary>
+        public int TargetDrawnSplats = 300000;
+        /// <summary>Minimum keep probability applied by the closed-loop splat budget controller.</summary>
+        public float LodMinBudgetKeep = 0.25f;
+        /// <summary>Compress distance LOD bands on compact indoor/portrait scenes based on settled depths.</summary>
+        public bool LodSceneAdaptive = true;
+        /// <summary>3-sigma radius threshold (px) below which sub-pixel splats are smoothly thinned (0 disables).</summary>
+        public float LodSmallRadiusPx = 2.2f;
+        /// <summary>Minimum keep probability for tiny sub-pixel splats.</summary>
+        public float LodSmallMinKeep = 0.50f;
+        /// <summary>Normalized NDC radius where peripheral foveated thinning begins (>= 1.8 disables).</summary>
+        public float LodFoveatedStart = 0.55f;
+        /// <summary>Minimum keep probability at the far periphery.</summary>
+        public float LodFoveatedMinKeep = 0.50f;
     }
 
     public sealed class HandSettings
@@ -261,6 +279,15 @@ namespace PinchDrop.Core
                 cfg.Render.DropNearMeters = Json.GetFloat(render, "dropNearMeters", cfg.Render.DropNearMeters);
                 cfg.Render.CullBackfacing = Json.GetBool(render, "cullBackfacing", cfg.Render.CullBackfacing);
                 cfg.Render.AlphaCutoff = Json.GetFloat(render, "alphaCutoff", cfg.Render.AlphaCutoff);
+                cfg.Render.SceneMoveGain = Json.GetFloat(render, "sceneMoveGain", cfg.Render.SceneMoveGain);
+                cfg.Render.SceneMoveSmoothSeconds = Json.GetFloat(render, "sceneMoveSmoothSeconds", cfg.Render.SceneMoveSmoothSeconds);
+                cfg.Render.TargetDrawnSplats = Json.GetInt(render, "targetDrawnSplats", cfg.Render.TargetDrawnSplats);
+                cfg.Render.LodMinBudgetKeep = Json.GetFloat(render, "lodMinBudgetKeep", cfg.Render.LodMinBudgetKeep);
+                cfg.Render.LodSceneAdaptive = Json.GetBool(render, "lodSceneAdaptive", cfg.Render.LodSceneAdaptive);
+                cfg.Render.LodSmallRadiusPx = Json.GetFloat(render, "lodSmallRadiusPx", cfg.Render.LodSmallRadiusPx);
+                cfg.Render.LodSmallMinKeep = Json.GetFloat(render, "lodSmallMinKeep", cfg.Render.LodSmallMinKeep);
+                cfg.Render.LodFoveatedStart = Json.GetFloat(render, "lodFoveatedStart", cfg.Render.LodFoveatedStart);
+                cfg.Render.LodFoveatedMinKeep = Json.GetFloat(render, "lodFoveatedMinKeep", cfg.Render.LodFoveatedMinKeep);
             }
 
             var hands = root.TryGetValue("hands", out var hv) ? hv as Dictionary<string, object> : null;
@@ -385,6 +412,10 @@ namespace PinchDrop.Core
                ""sceneSizeMeters"": 0,
                ""stabiliseHeadBob"": false, ""stabiliseSeconds"": 0.15, ""stabiliseGain"": 1.0,
                ""stabiliseMax"": 0.08,
+               ""sceneMoveGain"": 1.0, ""sceneMoveSmoothSeconds"": 0.03,
+               ""targetDrawnSplats"": 300000, ""lodMinBudgetKeep"": 0.25, ""lodSceneAdaptive"": true,
+               ""lodSmallRadiusPx"": 2.2, ""lodSmallMinKeep"": 0.50,
+               ""lodFoveatedStart"": 0.55, ""lodFoveatedMinKeep"": 0.50,
                ""revealEffect"": true, ""revealBandMeters"": 0.35 },
   ""hands"": { ""mode"": ""auto"", ""controllerFallback"": true },
   ""passthrough"": { ""enabled"": true, ""neutralRoomFallback"": true },

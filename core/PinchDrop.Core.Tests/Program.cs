@@ -20,6 +20,8 @@ namespace PinchDrop.Core.Tests
             TestRevealCurve();
             TestRevealPlacement();
             TestPinchRegression();
+            TestSceneMover();
+            TestSplatBudgetController();
             TestConfigParsing();
             TestTrackingFilter();
             TestPdsLayout();
@@ -244,6 +246,175 @@ namespace PinchDrop.Core.Tests
             Check(dance.Reveal != null, "the latched pinch reveals when the hand reports again");
         }
 
+        static void TestSceneMover()
+        {
+            var mover = new SceneMover
+            {
+                PinchIn = 0.015f,
+                PinchOut = 0.038f,
+                Gain = 1.0f,
+                SmoothSeconds = 0f,
+                LostGraceSeconds = 0.25f,
+                MinHeadDistance = 0.16f,
+                MaxStepMeters = 0.35f
+            };
+            var headPos = new Vec3(0f, 1.6f, 0f);
+            var rightFar = new Vec3(0.25f, 1.35f, -0.40f);
+            var rightNearHead = new Vec3(0.05f, 1.60f, -0.05f);
+            PinchSample MakeRight(float? gap, Vec3 pos) => new PinchSample { Center = pos, Tip = pos, Gap = gap };
+
+            bool eng, rel;
+
+            // 1. Inactive when canMove == false; cannot engage without arming (open hand first).
+            mover.Step(false, MakeRight(0.010f, rightFar), false, new Vec3(-0.2f, 1.2f, -0.4f), false, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive && !eng && !rel, "scene mover stays inactive when canMove is false");
+
+            mover.Step(true, MakeRight(0.010f, rightFar), false, new Vec3(-0.2f, 1.2f, -0.4f), false, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive && !eng, "scene mover does not engage before right hand was seen open");
+
+            // Arm with open right hand.
+            mover.Step(true, MakeRight(0.060f, rightFar), false, new Vec3(-0.2f, 1.2f, -0.4f), false, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive, "open hand arms without engaging");
+
+            // 2. Blocked when rightBlocked, leftBlocked, or too close to head.
+            mover.Step(true, MakeRight(0.010f, rightFar), true, new Vec3(-0.2f, 1.2f, -0.4f), false, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive && !eng, "rightBlocked prevents engagement");
+
+            mover.Step(true, MakeRight(0.010f, rightFar), false, new Vec3(-0.2f, 1.2f, -0.4f), true, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive && !eng, "leftBlocked prevents engagement");
+
+            mover.Step(true, MakeRight(0.010f, rightNearHead), false, new Vec3(-0.2f, 1.2f, -0.4f), false, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive && !eng, "pinching near head does not engage scene move");
+
+            // 3. Engage on right pinch and move 1:1 with left hand X/Y/Z.
+            var left0 = new Vec3(-0.20f, 1.20f, -0.40f);
+            mover.Step(true, MakeRight(0.010f, rightFar), false, left0, false, headPos, 0.014f, out eng, out rel);
+            Check(mover.IsActive && eng && !rel && mover.IsDriving, "right pinch engages scene move");
+            Near(mover.Offset.Length, 0f, 1e-6f, "engaging establishes anchor with zero initial jump");
+
+            var left1 = new Vec3(-0.05f, 1.45f, -0.60f); // delta = (+0.15, +0.25, -0.20)
+            mover.Step(true, MakeRight(0.012f, rightFar), false, left1, false, headPos, 0.014f, out eng, out rel);
+            Near(mover.TargetOffset.X, 0.15f, 1e-5f, "left +X translates scene +X 1:1");
+            Near(mover.TargetOffset.Y, 0.25f, 1e-5f, "left +Y translates scene +Y 1:1");
+            Near(mover.TargetOffset.Z, -0.20f, 1e-5f, "left -Z translates scene -Z 1:1");
+            Near(Vec3.Distance(mover.Offset, mover.TargetOffset), 0f, 1e-5f, "zero smoothing applies instantly");
+
+            // 4. Hysteresis band + brief right tracking loss (< LostGraceSeconds) keep move active.
+            var left2 = new Vec3(-0.05f, 1.55f, -0.60f); // +0.10 Y
+            mover.Step(true, MakeRight(0.028f, rightFar), false, left2, false, headPos, 0.014f, out eng, out rel);
+            Check(mover.IsActive && !rel, "hysteresis band holds movement active");
+            Near(mover.TargetOffset.Y, 0.35f, 1e-5f, "movement continues inside hysteresis band");
+
+            mover.Step(true, MakeRight(null, rightFar), false, left2, false, headPos, 0.10f, out eng, out rel);
+            Check(mover.IsActive && !rel, "brief right-hand gap loss keeps movement active");
+
+            // Tracking loss > LostGraceSeconds releases cleanly.
+            mover.Step(true, MakeRight(null, rightFar), false, left2, false, headPos, 0.20f, out eng, out rel);
+            Check(!mover.IsActive && rel, "prolonged right-hand tracking loss releases movement");
+
+            // Re-arm, re-engage, and verify open release edge.
+            mover.Step(true, MakeRight(0.055f, rightFar), false, left2, false, headPos, 0.014f, out eng, out rel);
+            mover.Step(true, MakeRight(0.010f, rightFar), false, left2, false, headPos, 0.014f, out eng, out rel);
+            Check(mover.IsActive && eng, "re-engages after opening");
+            mover.Step(true, MakeRight(0.045f, rightFar), false, left2, false, headPos, 0.014f, out eng, out rel);
+            Check(!mover.IsActive && rel, "right gap >= PinchOut releases cleanly");
+
+            // 5. Ratcheting: moving left hand while unpinched does nothing; re-pinching accumulates from new spot.
+            var left3 = new Vec3(0.30f, 1.00f, -0.20f);
+            mover.Step(true, MakeRight(0.060f, rightFar), false, left3, false, headPos, 0.014f, out eng, out rel);
+            Near(mover.TargetOffset.Y, 0.35f, 1e-5f, "left hand motion while unpinched does not move scene");
+
+            mover.Step(true, MakeRight(0.010f, rightFar), false, left3, false, headPos, 0.014f, out eng, out rel);
+            Near(mover.TargetOffset.Y, 0.35f, 1e-5f, "re-pinch ratchets without jumping");
+
+            var left4 = new Vec3(0.40f, 1.10f, -0.20f); // (+0.10, +0.10, 0)
+            mover.Step(true, MakeRight(0.010f, rightFar), false, left4, false, headPos, 0.014f, out eng, out rel);
+            Near(mover.TargetOffset.X, 0.25f, 1e-5f, "ratcheted X accumulates cleanly");
+            Near(mover.TargetOffset.Y, 0.45f, 1e-5f, "ratcheted Y accumulates cleanly");
+
+            // 6. Left-hand tracking drop/re-entry and > MaxStepMeters teleport re-anchor without jump.
+            mover.Step(true, MakeRight(0.010f, rightFar), false, null, false, headPos, 0.014f, out eng, out rel);
+            Check(mover.IsActive && !mover.IsDriving, "left tracking loss suspends driving while clutch stays active");
+            var leftJump = new Vec3(-0.60f, 0.20f, -1.20f);
+            mover.Step(true, MakeRight(0.010f, rightFar), false, leftJump, false, headPos, 0.014f, out eng, out rel);
+            Near(mover.TargetOffset.X, 0.25f, 1e-5f, "left tracking re-entry re-anchors with no jump");
+
+            mover.Step(true, MakeRight(0.010f, rightFar), false, leftJump + new Vec3(0.60f, 0f, 0f), false, headPos, 0.014f, out eng, out rel);
+            Near(mover.TargetOffset.X, 0.25f, 1e-5f, "single-frame teleport > MaxStepMeters re-anchors with no jump");
+
+            // 7. Smoothing convergence, Nudge, ResetOffset, Reset.
+            mover.SmoothSeconds = 0.03f;
+            mover.Step(true, MakeRight(0.010f, rightFar), false, leftJump + new Vec3(0.70f, 0f, 0f), false, headPos, 0.014f, out eng, out rel);
+            Check(mover.Offset.X > 0.25f && mover.Offset.X < 0.35f, "smoothing lags smoothly on first step");
+            for (int i = 0; i < 30; i++)
+                mover.Step(true, MakeRight(0.010f, rightFar), false, leftJump + new Vec3(0.70f, 0f, 0f), false, headPos, 0.014f, out eng, out rel);
+            Near(mover.Offset.X, 0.35f, 1e-4f, "smoothing converges to TargetOffset");
+
+            mover.Nudge(new Vec3(0.05f, -0.05f, 0.10f));
+            Near(mover.Offset.X, 0.40f, 1e-4f, "Nudge shifts offset directly");
+
+            mover.ResetOffset();
+            Near(mover.Offset.Length, 0f, 1e-6f, "ResetOffset zeroes offset");
+            Check(mover.IsActive, "ResetOffset keeps active clutch");
+
+            mover.Reset();
+            Check(!mover.IsActive && mover.Offset.Length == 0f, "Reset clears active state and offset");
+        }
+
+        static void TestSplatBudgetController()
+        {
+            // 1. Outdoor depth distribution (1.8..150 m) preserves maxNear=3.0m, maxMid=10.0m.
+            var outdoor = new List<float>();
+            for (int i = 0; i < 100; i++)
+                outdoor.Add(1.8f + (i / 99f) * (i / 99f) * 148.2f);
+            SplatBudgetController.ComputeSceneLodBands(outdoor, 3.0f, 10.0f, out float outNear, out float outMid);
+            Near(outNear, 3.0f, 1e-4f, "outdoor scenes preserve maxNear=3.0m");
+            Near(outMid, 10.0f, 1e-4f, "outdoor scenes preserve maxMid=10.0m");
+
+            // 2. Compact portrait depth distribution (1.5..2.3 m) compresses bands proportionally.
+            var portrait = new List<float>();
+            for (int i = 0; i < 101; i++)
+                portrait.Add(1.5f + i * 0.008f);
+            SplatBudgetController.ComputeSceneLodBands(portrait, 3.0f, 10.0f, out float portNear, out float portMid);
+            Near(portNear, 1.78f, 0.02f, "compact portrait compresses effNear near p35 (~1.78m)");
+            Near(portMid, 2.23f, 0.03f, "compact portrait compresses effMid near effNear+0.45 (~2.23m)");
+
+            // 3. Closed-loop convergence on a 590k visible cloud (pow(keep, 0.9) response).
+            var ctrl = new SplatBudgetController { TargetSplats = 300000, MinKeep = 0.25f };
+            int gen = 0;
+            uint binned = 590000;
+            float submitted = 1f;
+            float minSeen = 1f;
+            for (int frame = 1; frame <= 180; frame++)
+            {
+                if (frame % 6 == 0)
+                {
+                    gen++;
+                    binned = (uint)Math.Round(590000.0 * Math.Pow(submitted, 0.9));
+                    submitted = ctrl.Keep;
+                }
+                float k = ctrl.Step(true, binned, submitted, 1, gen, 1f / 72f);
+                if (frame > 90) minSeen = Math.Min(minSeen, k);
+            }
+            uint steadyBinned = (uint)Math.Round(590000.0 * Math.Pow(ctrl.Keep, 0.9));
+            Check(steadyBinned >= 270000 && steadyBinned <= 325000,
+                  $"closed-loop budget converges near 300k (got {steadyBinned})");
+            Check(Math.Abs(ctrl.Keep - ctrl.DesiredKeep) < 0.02f && ctrl.Keep >= minSeen - 0.01f,
+                  "closed-loop budget settles smoothly without oscillation");
+
+            // 4. Readbacks from GPU-strided frames (submittedGpuStride > 1) must be ignored.
+            float beforeIgnore = ctrl.DesiredKeep;
+            ctrl.Step(true, 100000u, 1f, 2, gen + 1, 0.014f);
+            Near(ctrl.DesiredKeep, beforeIgnore, 1e-6f, "readbacks with submittedGpuStride > 1 are ignored");
+
+            // 5. binnedSplats == 0 and active == false both relax Keep back toward 1.0.
+            ctrl.Step(true, 0u, ctrl.Keep, 1, gen + 2, 0.014f);
+            Near(ctrl.DesiredKeep, 1f, 1e-6f, "binnedSplats == 0 resets DesiredKeep to 1.0");
+            for (int i = 0; i < 120; i++)
+                ctrl.Step(false, 590000u, 0.5f, 1, gen + 3 + i, 0.02f);
+            Near(ctrl.Keep, 1f, 0.02f, "inactive budget controller smoothly relaxes Keep back to 1.0");
+        }
+
         // ---------------------------------------------------------------- config / tracking
 
         static void TestConfigParsing()
@@ -268,7 +439,26 @@ namespace PinchDrop.Core.Tests
                   AppConfig.PeekSchemaVersion(AppConfig.ExampleJson()) == cfg.SchemaVersion,
                   "config carries the schema version the app compares against");
             Near(cfg.Render.TargetDistance, 1.5f, 1e-6f, "config target distance to the near edge");
+            Near(cfg.Render.SceneMoveGain, 1.0f, 1e-6f, "config sceneMoveGain default");
+            Near(cfg.Render.SceneMoveSmoothSeconds, 0.03f, 1e-6f, "config sceneMoveSmoothSeconds default");
+            Check(cfg.Render.TargetDrawnSplats == 300000, "config targetDrawnSplats default");
+            Near(cfg.Render.LodMinBudgetKeep, 0.25f, 1e-6f, "config lodMinBudgetKeep default");
+            Check(cfg.Render.LodSceneAdaptive, "config lodSceneAdaptive default");
+            Near(cfg.Render.LodSmallRadiusPx, 2.2f, 1e-6f, "config lodSmallRadiusPx default");
+            Near(cfg.Render.LodSmallMinKeep, 0.50f, 1e-6f, "config lodSmallMinKeep default");
+            Near(cfg.Render.LodFoveatedStart, 0.55f, 1e-6f, "config lodFoveatedStart default");
+            Near(cfg.Render.LodFoveatedMinKeep, 0.50f, 1e-6f, "config lodFoveatedMinKeep default");
             Check(!cfg.Render.StabiliseHeadBob, "bob stabilisation ships off (it swims on deliberate motion)");
+            var overrideCfg = AppConfig.Parse(@"{ ""render"": { ""sceneMoveGain"": 1.5, ""sceneMoveSmoothSeconds"": 0.05, ""targetDrawnSplats"": 240000, ""lodMinBudgetKeep"": 0.30, ""lodSceneAdaptive"": false, ""lodSmallRadiusPx"": 2.8, ""lodSmallMinKeep"": 0.40, ""lodFoveatedStart"": 0.65, ""lodFoveatedMinKeep"": 0.45 } }");
+            Near(overrideCfg.Render.SceneMoveGain, 1.5f, 1e-6f, "config sceneMoveGain override");
+            Near(overrideCfg.Render.SceneMoveSmoothSeconds, 0.05f, 1e-6f, "config sceneMoveSmoothSeconds override");
+            Check(overrideCfg.Render.TargetDrawnSplats == 240000, "config targetDrawnSplats override");
+            Near(overrideCfg.Render.LodMinBudgetKeep, 0.30f, 1e-6f, "config lodMinBudgetKeep override");
+            Check(!overrideCfg.Render.LodSceneAdaptive, "config lodSceneAdaptive override");
+            Near(overrideCfg.Render.LodSmallRadiusPx, 2.8f, 1e-6f, "config lodSmallRadiusPx override");
+            Near(overrideCfg.Render.LodSmallMinKeep, 0.40f, 1e-6f, "config lodSmallMinKeep override");
+            Near(overrideCfg.Render.LodFoveatedStart, 0.65f, 1e-6f, "config lodFoveatedStart override");
+            Near(overrideCfg.Render.LodFoveatedMinKeep, 0.45f, 1e-6f, "config lodFoveatedMinKeep override");
             // A config written by the previous build has no schemaVersion at all: it must read as 0
             // so the app replaces it instead of running on defaults whose meaning has changed.
             Check(AppConfig.PeekSchemaVersion("{}") == 0, "unversioned config reads as version 0");

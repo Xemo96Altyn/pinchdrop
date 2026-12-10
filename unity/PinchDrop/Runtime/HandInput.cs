@@ -157,6 +157,43 @@ namespace PinchDrop.Quest
             return true;
         }
 
+        /// <summary>Stable world-space anchor for translating the scene (palm joint, wrist/knuckle midpoint, or controller).</summary>
+        public bool TryGetMoveAnchor(Handedness side, out Vec3 worldPos)
+        {
+            worldPos = Vec3.Zero;
+            if (HandTrackingAvailable)
+            {
+                XRHand hand;
+                if (_subsystem.TryGetHand(side, out hand) && hand.isTracked)
+                {
+                    if (TryPose(hand, XRHandJointID.Palm, out Vector3 palm))
+                    {
+                        worldPos = ToCore(palm);
+                        return true;
+                    }
+                    if (TryPose(hand, XRHandJointID.Wrist, out Vector3 wrist) &&
+                        TryPose(hand, XRHandJointID.MiddleProximal, out Vector3 middle))
+                    {
+                        worldPos = ToCore(Vector3.Lerp(wrist, middle, 0.54f));
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            if (_allowControllers)
+            {
+                PinchSample? sample = side == Handedness.Left
+                    ? SampleController(XRNode.LeftHand, ref _leftController)
+                    : SampleController(XRNode.RightHand, ref _controller);
+                if (sample.HasValue)
+                {
+                    worldPos = sample.Value.Center;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         PinchSample? SampleHand(XRHand hand)
         {
             if (!hand.isTracked) return null;

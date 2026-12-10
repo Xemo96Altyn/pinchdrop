@@ -184,6 +184,9 @@ namespace PinchDrop.Quest
         public int Drawn => Active;
         public int BinsFilled { get; private set; }
         public uint BinnedSplats { get; private set; }
+        public float LastReadbackBudgetKeep { get; private set; } = 1f;
+        public int LastReadbackGpuStride { get; private set; } = 1;
+        public int ReadbackGeneration { get; private set; }
         public bool LastPassOk { get; private set; }
         public Bounds Bounds { get; private set; }
 
@@ -228,6 +231,11 @@ namespace PinchDrop.Quest
         public float LodMidMeters = 10f;
         public int LodMidStride = 2;
         public int LodFarStride = 3;
+        public float BudgetKeep = 1f;
+        public float SmallSplatPx = 2.2f;
+        public float SmallSplatMinKeep = 0.50f;
+        public float FoveatedStart = 0.55f;
+        public float FoveatedMinKeep = 0.50f;
         /// <summary>Depth range the sort bins are spread over. Unity's camera near/far (0.05..1000) squeezes
         /// an interior scene - everything within 0.6..2.5 m - into a handful of bins, so hundreds of
         /// thousands of atomic increments land on the same addresses. The app sets this from the measured
@@ -307,6 +315,10 @@ namespace PinchDrop.Quest
             MaxScreenRadiusPx = cfg.MaxScreenRadiusPx;
             DropNearMeters = cfg.DropNearMeters;
             AlphaCutoff = cfg.AlphaCutoff;
+            SmallSplatPx = cfg.LodSmallRadiusPx;
+            SmallSplatMinKeep = cfg.LodSmallMinKeep;
+            FoveatedStart = cfg.LodFoveatedStart;
+            FoveatedMinKeep = cfg.LodFoveatedMinKeep;
             Bounds = cullBounds ?? new Bounds(Vector3.zero, Vector3.one * 10000f);
 
             InitFixedBuffers();
@@ -379,6 +391,10 @@ namespace PinchDrop.Quest
             _scaleLogSpan = asset.ScaleLogSpan;
             BinsFilled = 0;
             BinnedSplats = 0;
+            BudgetKeep = 1f;
+            LastReadbackBudgetKeep = 1f;
+            LastReadbackGpuStride = 1;
+            ReadbackGeneration = 0;
             CappedSplats = 0;
             LargestRawRadiusPx = 0f;
             ShrunkSplats = 0;
@@ -459,6 +475,19 @@ namespace PinchDrop.Quest
             _cs.SetFloat("_LodMid", LodMidMeters);
             _cs.SetInt("_LodStrideMid", Mathf.Max(1, LodMidStride));
             _cs.SetInt("_LodStrideFar", Mathf.Max(1, LodFarStride));
+            float modelScale = Mathf.Max(1e-4f, ((Vector3)_model.GetColumn(0)).magnitude);
+            float clampedBudget = Mathf.Clamp(BudgetKeep, 0.12f, 1f);
+            _cs.SetFloat("_BudgetKeep", clampedBudget);
+            _cs.SetFloat("_SmallSplatPx", SmallSplatPx);
+            _cs.SetFloat("_SmallSplatMinKeep", SmallSplatMinKeep);
+            _cs.SetFloat("_FoveatedStart", FoveatedStart);
+            _cs.SetFloat("_FoveatedMinKeep", FoveatedMinKeep);
+            _cs.SetFloat("_ModelScale", modelScale);
+            _cs.SetFloat("_FxMode", FxMode);
+            _cs.SetFloat("_FxProgress", FxProgress);
+            _cs.SetFloat("_FxTime", FxTime);
+            _cs.SetFloat("_FxGlitch", FxGlitch);
+            _cs.SetVector("_RevealOrigin", RevealOrigin);
 
             // Stereo instancing doubles the instance range per eye; multiview (what Quest actually uses)
             // renders each instance in both views from one draw, so the range stays as-is.
@@ -498,9 +527,12 @@ namespace PinchDrop.Quest
                                   $"supportClamped={ShrunkSplats}");
                 });
             }
-            if (Time.frameCount % 30 == 0 && !_readbackPending)
+            int readbackInterval = (Visible && GlobalAlpha > 0.01f) ? 6 : 30;
+            if (Time.frameCount % readbackInterval == 0 && !_readbackPending)
             {
                 _readbackPending = true;
+                float snapBudget = clampedBudget;
+                int snapStride = stride;
                 AsyncGPUReadback.Request(_binCount, req =>
                 {
                     _readbackPending = false;
@@ -512,6 +544,9 @@ namespace PinchDrop.Quest
                         if (data[i] > 0) { filled++; sum += data[i]; }
                     BinsFilled = filled;
                     BinnedSplats = sum;
+                    LastReadbackBudgetKeep = snapBudget;
+                    LastReadbackGpuStride = snapStride;
+                    ReadbackGeneration++;
                 });
             }
         }

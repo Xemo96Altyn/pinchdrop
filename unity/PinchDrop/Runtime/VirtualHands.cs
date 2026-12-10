@@ -159,6 +159,8 @@ namespace PinchDrop.Quest
         readonly List<Vector4> _wireUvs   = new List<Vector4>(2560);
         readonly List<int>     _wireTris  = new List<int>(3072);
 
+        public bool SceneMoveActive { get; set; }
+
         // Per-frame scratch arrays to avoid GC allocations.
         readonly Vector3[] _ringA = new Vector3[HexSides];
         readonly Vector3[] _ringB = new Vector3[HexSides];
@@ -401,7 +403,10 @@ namespace PinchDrop.Quest
 
             // 7) Inner palm floating hexagonal reticle (responds gently to open hand).
             if (hasPalm)
-                BuildPalmReticle(palmCenter, palmFwd, palmSide, palmOut, handScale, _openSmooth[h], now, idBase + 55, eyePos);
+            {
+                bool moveHighlight = SceneMoveActive && side == Handedness.Left;
+                BuildPalmReticle(palmCenter, palmFwd, palmSide, palmOut, handScale, _openSmooth[h], now, idBase + 55, eyePos, moveHighlight);
+            }
 
             // 8) Live thumb-index pinch convergence reticle & quantized micro-arc.
             if (hasPinchPair && pinch > 0.03f)
@@ -612,31 +617,34 @@ namespace PinchDrop.Quest
         }
 
         void BuildPalmReticle(Vector3 palmCenter, Vector3 palmFwd, Vector3 palmSide, Vector3 palmOut,
-                              float s, float openAmt, float now, int segId, Vector3 eyePos)
+                              float s, float openAmt, float now, int segId, Vector3 eyePos, bool moveHighlight = false)
         {
             Vector3 c = palmCenter + palmOut * (0.0115f * s);
-            float vis = 0.48f + 0.52f * openAmt;
-            float rOuter = (0.0145f + 0.0030f * openAmt) * s;
-            float rInner = (0.0068f + 0.0018f * openAmt) * s;
+            float vis = moveHighlight ? 1f : 0.48f + 0.52f * openAmt;
+            float rScale = moveHighlight ? 1.25f : 1f;
+            float rOuter = (0.0145f + 0.0030f * openAmt) * s * rScale;
+            float rInner = (0.0068f + 0.0018f * openAmt) * s * rScale;
 
-            // Outer slowly rotating cyan hexagon.
-            float aOuter = now * 0.30f;
+            // Outer slowly rotating cyan hexagon (bright cyber-yellow while coupled to scene move).
+            float aOuter = now * (moveHighlight ? 1.4f : 0.30f);
+            Color outerCol = moveHighlight ? WithAlpha(Yellow, 0.98f) : WithAlpha(Cyan, 0.74f * vis);
             AddRing3D(c, palmSide, palmFwd, rOuter, rOuter, 6, aOuter, aOuter + Mathf.PI * 2f,
-                      0.00105f * s, WithAlpha(Cyan, 0.74f * vis), 0.30f, 0.45f, segId, eyePos);
+                      0.00105f * s, outerCol, 0.30f, moveHighlight ? 0.85f : 0.45f, segId, eyePos);
 
             // Inner counter-rotating cyber-yellow diamond.
-            float aInner = -now * 0.45f;
+            float aInner = -now * (moveHighlight ? 2.1f : 0.45f);
+            Color innerCol = moveHighlight ? WithAlpha(Color.Lerp(Yellow, White, 0.5f), 0.98f) : WithAlpha(Yellow, 0.88f * vis);
             AddRing3D(c + palmOut * (0.0012f * s), palmSide, palmFwd, rInner, rInner, 4, aInner, aInner + Mathf.PI * 2f,
-                      0.00105f * s, WithAlpha(Yellow, 0.88f * vis), 0.32f, 0.65f, segId + 1, eyePos);
+                      0.00105f * s, innerCol, 0.32f, moveHighlight ? 0.95f : 0.65f, segId + 1, eyePos);
 
             // 4 tiny corner ticks echoing PanelWidgets corner brackets.
-            Color tickCol = WithAlpha(Cyan, 0.68f * vis);
+            Color tickCol = moveHighlight ? WithAlpha(Yellow, 0.92f) : WithAlpha(Cyan, 0.68f * vis);
             for (int k = 0; k < 4; k++)
             {
                 float a = Mathf.PI * 0.25f + k * (Mathf.PI * 0.5f);
                 Vector3 dir = palmSide * Mathf.Cos(a) + palmFwd * Mathf.Sin(a);
                 AddWireSegment(c + dir * (rOuter * 1.10f), c + dir * (rOuter * 1.32f),
-                               0.0009f * s, tickCol, 0.31f, 0.40f, segId + 2 + k, eyePos);
+                               0.0009f * s, tickCol, 0.31f, moveHighlight ? 0.75f : 0.40f, segId + 2 + k, eyePos);
             }
         }
 

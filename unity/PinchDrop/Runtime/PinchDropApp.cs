@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using UnityEngine;
 using UnityEngine.XR;
+using UnityEngine.XR.Hands;
 using PinchDrop.Core;
 
 namespace PinchDrop.Quest
@@ -46,6 +47,12 @@ namespace PinchDrop.Quest
         ScenePreloader _preloader;
         HandInput _hands;
         Choreography _dance;
+        SceneMover _sceneMover;
+        SplatBudgetController _budgetCtrl;
+        float _sceneLodNear = 3f, _sceneLodMid = 10f;
+        bool _hasSceneLodBands;
+        readonly List<float> _depthScratch = new List<float>(2048);
+        float _baseBinFar = 1000f;
         Transform _origin;
         Camera _cam;
         Transform _head;
@@ -257,6 +264,18 @@ namespace PinchDrop.Quest
             _splats.Visible = false;
             _particles = new ParticleRenderer(ParticleShader, _origin);
             _dance = new Choreography(PhotoColors.Neutral(0.75f), _cfg.Choreography);
+            _sceneMover = new SceneMover
+            {
+                PinchIn = _cfg.Choreography.PinchIn,
+                PinchOut = Mathf.Max(_cfg.Choreography.PinchIn + 0.015f, Mathf.Min(_cfg.Choreography.PinchOut, 0.038f)),
+                Gain = Mathf.Max(0.05f, _cfg.Render.SceneMoveGain),
+                SmoothSeconds = Mathf.Max(0f, _cfg.Render.SceneMoveSmoothSeconds),
+            };
+            _budgetCtrl = new SplatBudgetController
+            {
+                TargetSplats = Mathf.Max(0, _cfg.Render.TargetDrawnSplats),
+                MinKeep = Mathf.Clamp(_cfg.Render.LodMinBudgetKeep, 0.05f, 1f),
+            };
 
             // Compile shader variants once at startup, never again on scene switch.
             if (!_shadersWarmed)
@@ -1265,13 +1284,14 @@ namespace PinchDrop.Quest
                 float band = Mathf.Max(0.24f, _splats.RevealBand * 1.25f);
                 float env = 1f - Mathf.SmoothStep(0.84f, 0.99f, prog);
                 Vector3 seed = HandInput.ToUnity(activeReveal.Seed);
+                Vector3 moveOffset = _sceneMover != null ? HandInput.ToUnity(_sceneMover.Offset) : Vector3.zero;
                 for (int i = 0; i < _scanByteCount; i++)
                 {
                     float curD = _scanDist[i] * growth;
                     float diff = Mathf.Abs(curD - _splats.RevealFront);
                     if (diff > band) continue;
                     float k = 1f - diff / band;
-                    Vector3 p = Vector3.Lerp(seed, _scanPos[i], growth);
+                    Vector3 p = Vector3.Lerp(seed, _scanPos[i], growth) + moveOffset;
                     Color col = _scanRand[i] > 0.55f ? PanelWidgets.Yellow : PanelWidgets.Cyan;
                     glows.Add(new Glow
                     {
@@ -1367,6 +1387,12 @@ namespace PinchDrop.Quest
                 _purge = 0f;
                 _manualReveal = null;
                 _dance?.Reset();
+                _sceneMover?.Reset();
+                _budgetCtrl?.Reset();
+                _hasSceneLodBands = false;
+                _baseBinFar = 1000f;
+                if (_archive != null) _archive.ExternalInputLock = false;
+                if (_virtualHands != null) _virtualHands.SceneMoveActive = false;
                 if (_purgeResetIdle)
                 {
                     _autoRevealed = false;
@@ -1558,6 +1584,12 @@ namespace PinchDrop.Quest
             _manualReveal = null;
             _autoRevealed = false;
             _xrStartAt = -1;
+            _sceneMover?.Reset();
+            _budgetCtrl?.Reset();
+            _hasSceneLodBands = false;
+            _baseBinFar = 1000f;
+            if (_archive != null) _archive.ExternalInputLock = false;
+            if (_virtualHands != null) _virtualHands.SceneMoveActive = false;
             _sceneMatrix = HandInput.ToUnity(asset.BaseSceneMatrix);
             if (_entry.MirrorX)
             {
@@ -1855,6 +1887,10 @@ namespace PinchDrop.Quest
             if (!ReferenceEquals(nowReveal, _lastReveal))
             {
                 _lastReveal = nowReveal;
+                _sceneMover?.Reset();
+                _budgetCtrl?.Reset();
+                _hasSceneLodBands = false;
+                _baseBinFar = 1000f;
                 if (nowReveal != null)
                 {
                     // The pinch gesture builds its reveal INSIDE the choreography, so this is the first
@@ -1863,6 +1899,7 @@ namespace PinchDrop.Quest
                     // cloud started 2.5 m away, 0.5 m above the floor, and its reveal wave radius was
                     // never measured, so the wave hid the whole cloud until it switched off.
                     if (!ReferenceEquals(nowReveal, _manualReveal)) PlaceReveal(nowReveal);
+                    if (_entry != null) _archive?.SetLiveScene(_entry.Id);
                     _revealSerial++;
                     var m = nowReveal.Model(now, Vec3.Zero);
                     Debug.Log($"[reveal] new #{_revealSerial} anchor={m.Translation.X:0.00},{m.Translation.Y:0.00},{m.Translation.Z:0.00}");
@@ -1908,6 +1945,33 @@ namespace PinchDrop.Quest
             }
 
             var activeReveal = _dance.Reveal ?? _manualReveal;
+            if (_sceneMover != null)
+            {
+                bool canMove = activeReveal != null && _purge <= 0f && (_archive == null || !_archive.IsBusy);
+                PinchSample? rightMove = canMove ? _hands.Sample(Handedness.Right) : (PinchSample?)null;
+                PinchSample? leftSample = canMove ? _hands.Sample(Handedness.Left) : (PinchSample?)null;
+                bool rightBlocked = _archive != null && _archive.CapturesInput(rightMove);
+                bool leftBlocked = _archive != null && _archive.CapturesInput(leftSample);
+                Vec3? leftAnchor = (canMove && _hands.TryGetMoveAnchor(Handedness.Left, out Vec3 la)) ? la : (Vec3?)null;
+                _sceneMover.Step(canMove, rightMove, rightBlocked, leftAnchor, leftBlocked,
+                                 HandInput.ToCore(_cam.transform.position), Time.unscaledDeltaTime,
+                                 out bool moveEngaged, out bool moveReleased);
+                if (_archive != null) _archive.ExternalInputLock = _sceneMover.IsActive;
+                if (_virtualHands != null) _virtualHands.SceneMoveActive = _sceneMover.IsActive;
+                if (moveEngaged)
+                {
+                    Vector3 sfxPos = leftAnchor.HasValue ? HandInput.ToUnity(leftAnchor.Value)
+                        : (rightMove.HasValue ? HandInput.ToUnity(rightMove.Value.Center) : _cam.transform.position);
+                    _sound?.PlayUiGrab(sfxPos);
+                    Debug.Log("[move] engaged");
+                }
+                else if (moveReleased)
+                {
+                    Vector3 sfxPos = leftAnchor.HasValue ? HandInput.ToUnity(leftAnchor.Value) : _cam.transform.position;
+                    _sound?.PlayUiRelease(sfxPos);
+                    Debug.Log($"[move] released offset={_sceneMover.TargetOffset}");
+                }
+            }
             Mat4 model = Mat4.Identity;
             if (activeReveal != null)
             {
@@ -1930,8 +1994,21 @@ namespace PinchDrop.Quest
                 _splats.GpuStride = prog < 0.999f ? Mathf.Max(2, settled) : settled;
                 // Density by distance rather than by index: the fill budget goes to the near field,
                 // where the extra splats are actually visible.
-                _splats.LodNearMeters = _cfg.Render.LodNearMeters;
-                _splats.LodMidMeters = Mathf.Max(_cfg.Render.LodNearMeters + 0.1f, _cfg.Render.LodMidMeters);
+                float lodNear = _hasSceneLodBands ? _sceneLodNear : _cfg.Render.LodNearMeters;
+                float lodMid = _hasSceneLodBands ? _sceneLodMid : _cfg.Render.LodMidMeters;
+                _splats.LodNearMeters = lodNear;
+                _splats.LodMidMeters = Mathf.Max(lodNear + 0.1f, lodMid);
+                bool benchMode = _bench || _cfg.Benchmark.Enabled;
+                _splats.SmallSplatPx = benchMode ? 0f : _cfg.Render.LodSmallRadiusPx;
+                _splats.SmallSplatMinKeep = _cfg.Render.LodSmallMinKeep;
+                _splats.FoveatedStart = benchMode ? 2.0f : _cfg.Render.LodFoveatedStart;
+                _splats.FoveatedMinKeep = _cfg.Render.LodFoveatedMinKeep;
+                bool budgetActive = !benchMode && prog >= 0.999f && _purge <= 0f && _cfg.Render.TargetDrawnSplats > 0;
+                _splats.BudgetKeep = _budgetCtrl != null
+                    ? _budgetCtrl.Step(budgetActive, _splats.BinnedSplats,
+                                       _splats.LastReadbackBudgetKeep, _splats.LastReadbackGpuStride,
+                                       _splats.ReadbackGeneration, Time.unscaledDeltaTime)
+                    : 1f;
                 // The frame is roughly half fixed cost and half cost per splat, and only the device knows
                 // the split. So the mid/far thinning follows the measured frame time instead of a guess:
                 // over budget climbs one step (at most one every 0.4 s, so it cannot oscillate), well
@@ -1940,7 +2017,7 @@ namespace PinchDrop.Quest
                 // Inspection guard: inside arm's reach the wearer is looking at a surface, not crossing a
                 // field, and adaptive thinning there changes the shape of what they are examining.
                 float camToScene = Vector3.Distance(_cam.transform.position,
-                                                    _sceneMatrix.MultiplyPoint3x4(_sceneCentre))
+                                                    _lastDrawnModel.MultiplyPoint3x4(_sceneCentre))
                                    - _sceneRadius;
                 bool inspectMode = camToScene < _cfg.Render.LodHoldNearMeters;
                 if (inspectMode && _lodExtra != 0)
@@ -1981,11 +2058,24 @@ namespace PinchDrop.Quest
                     var eye0 = _cam.transform.position;
                     var fwd0 = _cam.transform.forward;
                     float near = float.MaxValue, far = float.MinValue;
+                    _depthScratch.Clear();
                     foreach (var sp in _samples)
                     {
                         var q = m.MultiplyPoint3x4(HandInput.ToUnity(sp));
                         float d = Vector3.Dot(q - eye0, fwd0);
                         near = Mathf.Min(near, d); far = Mathf.Max(far, d);
+                        if (d > 0.05f) _depthScratch.Add(d);
+                    }
+                    if (_cfg.Render.LodSceneAdaptive && _depthScratch.Count >= 8)
+                    {
+                        SplatBudgetController.ComputeSceneLodBands(_depthScratch, _cfg.Render.LodNearMeters,
+                                                                   _cfg.Render.LodMidMeters,
+                                                                   out _sceneLodNear, out _sceneLodMid);
+                        _hasSceneLodBands = true;
+                        _splats.LodNearMeters = _sceneLodNear;
+                        _splats.LodMidMeters = Mathf.Max(_sceneLodNear + 0.1f, _sceneLodMid);
+                        Debug.Log($"[lod] sceneBands near={_sceneLodNear:0.00}m mid={_sceneLodMid:0.00}m " +
+                                  $"(cfg {_cfg.Render.LodNearMeters:0.00}..{_cfg.Render.LodMidMeters:0.00}m)");
                     }
                     Debug.Log($"[place] rendered near={near:0.00}m far={far:0.00}m " +
                               $"modelT={m.GetColumn(3)} sceneMatrixT={_sceneMatrix.GetColumn(3)} origin={_trackingOrigin}");
@@ -2000,9 +2090,14 @@ namespace PinchDrop.Quest
                     // 5.17.0. Log-space precision is still fine: 1024 bins over 0.1..291 m is 1.1% of depth
                     // per bin, i.e. 6 mm at 0.5 m.
                     _splats.BinNear = Mathf.Max(0.10f, _cfg.Render.DropNearMeters);
-                    _splats.BinFar = Mathf.Max(_splats.BinNear * 8f, far * 1.3f);
+                    _baseBinFar = Mathf.Max(_splats.BinNear * 8f, far * 1.3f);
+                    _splats.BinFar = _baseBinFar;
                     Debug.Log($"[sort] binRange {_splats.BinNear:0.00}..{_splats.BinFar:0.00} m");
                 }
+                Vector3 moveOffset = _sceneMover != null ? HandInput.ToUnity(_sceneMover.Offset) : Vector3.zero;
+                if (_placeLogged)
+                    _splats.BinFar = Mathf.Max(_baseBinFar, _baseBinFar + moveOffset.magnitude * 1.3f);
+                if (moveOffset != Vector3.zero) m = Matrix4x4.Translate(moveOffset) * m;
                 if (bob != Vector3.zero) m = Matrix4x4.Translate(bob) * m;
                 _lastDrawnModel = m;
                 _splats.SetModel(m);
@@ -2046,7 +2141,7 @@ namespace PinchDrop.Quest
                         _splats.GlobalAlpha = 1f;
                         ResetStandingGlitch();
                         _splats.RevealFrontOn = _cfg.Render.RevealEffect && _revealRadius > 0.4f;
-                        _splats.RevealOrigin = seedWorld;
+                        _splats.RevealOrigin = seedWorld + moveOffset;
                         _splats.RevealBand = band;
                         _splats.RevealFront = Mathf.Max(0.04f, front);
                         Vector3 focusWorld = _cam != null
@@ -2095,6 +2190,7 @@ namespace PinchDrop.Quest
                 // (the previous attempt) let the compute cull everything, so the sort and draw pipelines
                 // were still cold - which is why the reveal kept freezing.
                 _splats.SetModel(_sceneMatrix);
+                _splats.BudgetKeep = 1f;
                 _splats.GlobalAlpha = 0f;
                 _splats.RevealFrontOn = false;
                 _splats.FxMode = 0;
@@ -2108,6 +2204,7 @@ namespace PinchDrop.Quest
             else
             {
                 _splats.SetModel(_sceneMatrix);
+                _splats.BudgetKeep = 1f;
                 _splats.GlobalAlpha = 1f;
                 _splats.RevealFrontOn = false;
                 _splats.FxMode = 0;
@@ -2144,7 +2241,7 @@ namespace PinchDrop.Quest
                           $"auto={_autoRevealed} progress={(activeReveal?.Progress(now) ?? -1f):0.00} " +
                           $"front={(_splats.RevealFrontOn ? _splats.RevealFront : -1f):0.0} " +
                           $"visible={_splats.Visible} modelScale={model.Column0.Length:0.000} anchor={model.Translation.X:0.00},{model.Translation.Y:0.00},{model.Translation.Z:0.00} head={_cam.transform.position.x:0.00},{_cam.transform.position.y:0.00},{_cam.transform.position.z:0.00} trk={InputTracking.GetLocalPosition(XRNode.CenterEye).y:0.00} rev={_revealSerial} vpos={_splats.LastView0.inverse.GetColumn(3).x:0.00},{_splats.LastView0.inverse.GetColumn(3).y:0.00},{_splats.LastView0.inverse.GetColumn(3).z:0.00} ndcA={ProjectAnchor(activeReveal):0.00} dev={XrHead.Pose(out _, out _)} " +
-                          $"bins={_splats.BinsFilled} binned={_splats.BinnedSplats} pass={_splats.LastPassOk} " +
+                          $"bins={_splats.BinsFilled} binned={_splats.BinnedSplats} bkeep={_splats.BudgetKeep:0.00} pass={_splats.LastPassOk} " +
                           $"glows={_particles.LastCount} surf={(surface.HasValue ? 1 : 0)} " +
                           $"gap={_gapNow:0.000} gmin={_gapMin:0.000} " +
                           $"radius={_revealRadius:0.0} " +
@@ -2315,6 +2412,31 @@ namespace PinchDrop.Quest
                     RequestSceneSwitch(i);
                 }
             if (Input.GetKeyDown(KeyCode.B)) StartBenchmark();
+
+            bool hasLiveScene = (_dance != null && _dance.Reveal != null) || _manualReveal != null;
+            if (hasLiveScene && _purge <= 0f)
+            {
+                if (Input.GetKeyDown(KeyCode.Backspace) || Input.GetKeyDown(KeyCode.Alpha0) || Input.GetKeyDown(KeyCode.Keypad0))
+                {
+                    _sceneMover?.ResetOffset();
+                    if (_cam != null) _sound?.PlayUiSoft(_cam.transform.position + _cam.transform.forward * 0.7f);
+                }
+
+                Vector3 nudge = Vector3.zero;
+                Vector3 fwd = _cam != null ? LevelForward(_cam.transform) : Vector3.forward;
+                Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
+                if (Input.GetKey(KeyCode.RightArrow)) nudge += right;
+                if (Input.GetKey(KeyCode.LeftArrow)) nudge -= right;
+                if (Input.GetKey(KeyCode.UpArrow)) nudge += fwd;
+                if (Input.GetKey(KeyCode.DownArrow)) nudge -= fwd;
+                if (Input.GetKey(KeyCode.PageUp)) nudge += Vector3.up;
+                if (Input.GetKey(KeyCode.PageDown)) nudge -= Vector3.up;
+                if (nudge.sqrMagnitude > 0f)
+                {
+                    float speed = Input.GetKey(KeyCode.LeftShift) ? 4.0f : 1.5f;
+                    _sceneMover?.Nudge(HandInput.ToCore(nudge.normalized * (speed * Time.deltaTime)));
+                }
+            }
         }
 
         /// <summary>
@@ -2471,7 +2593,7 @@ namespace PinchDrop.Quest
             GUI.Label(new Rect(16, 16, 1200, 24), $"PinchDrop · {_entry?.Id} · {_fps:0} fps", style);
             GUI.Label(new Rect(16, 40, 1200, 24), _hint, style);
             GUI.Label(new Rect(16, 64, 1200, 24),
-                      $"WASD move · Q/E down/up · Shift fast · right mouse look · space = pinch · P = re-seed · R = reset · 1-{Mathf.Min(9, _cfg.Scenes.Count)} = scene · B = benchmark",
+                      $"WASD move · Q/E down/up · Shift fast · right mouse look · Arrows/PgUp/PgDn = move scene · Backspace/0 = reset pos · space = pinch · P = re-seed · R = reset · 1-{Mathf.Min(9, _cfg.Scenes.Count)} = scene · B = benchmark",
                       style);
         }
 

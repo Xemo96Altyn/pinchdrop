@@ -216,70 +216,8 @@ Shader "PinchDrop/Splat"
                 }
                 else if (_FxMode > 2.5)
                 {
-                    // ---- Standing scene ambient micro-glitch / subtle signal lag ----
-                    // Tuned to stay peripheral and eye-friendly: quiet living motion without visual overload.
-                    float amp = saturate(_FxProgress);
-                    float burst = saturate(_FxGlitch) * amp;
-
-                    // Calmer quantized clocks (wrapped to preserve mobile GPU trig precision over long sessions).
-                    float lagTick = fmod(floor(_FxTime * 5.5), 2048.0);
-                    float fastTick = fmod(floor(_FxTime * 9.5), 2048.0);
-                    float burstTick = fmod(floor(_FxTime * 2.4), 2048.0);
-
-                    // 1) Small localized 3D "lagged frame" cells (~18 cm) that occasionally micro-hitch.
-                    float3 cell = floor(wpos * 5.5);
-                    float cellId = fmod(abs(cell.x * 17.3 + cell.y * 31.7 + cell.z * 53.1), 1024.0);
-                    float cellN = splatHash(float2(cellId, lagTick));
-                    float cellLag = step(lerp(0.992, 0.955, burst), cellN);
-                    float cellDirX = splatHash(float2(cellId + 3.1, lagTick)) - 0.5;
-                    float cellDirZ = splatHash(float2(cellId + 9.7, lagTick)) - 0.5;
-                    float cellDirY = splatHash(float2(cellId + 15.3, lagTick)) - 0.5;
-
-                    // 2) Fine horizontal scan-slice slips clustered around a narrow drifting ribbon during bursts.
-                    float ribbonY = _RevealOrigin.y + (splatHash(float2(burstTick, 4.13)) - 0.5) * 1.65;
-                    float ribbonMask = (1.0 - smoothstep(0.02, 0.11, abs(wpos.y - ribbonY))) * burst;
-                    float sliceId = floor(wpos.y * 26.0 + splatHash(float2(fastTick, 2.3)) * 0.35);
-                    float sliceN = splatHash(float2(sliceId, fastTick));
-                    float sliceThresh = lerp(0.995, 0.955, burst) - ribbonMask * 0.24;
-                    float tornBand = step(sliceThresh, sliceN);
-                    float sliceDir = splatHash(float2(sliceId + 11.7, fastTick)) - 0.5;
-
-                    // 3) Slow, whisper-quiet holo-refresh line drifting vertically through the scene.
-                    float sweepCycle = frac(_FxTime * 0.09);
-                    float sweepY = _RevealOrigin.y - 1.1 + sweepCycle * 4.0;
-                    float sweepDy = (wpos.y - sweepY) / 0.065;
-                    float sweepBand = exp(-(sweepDy * sweepDy)) * step(sweepCycle, 0.58) * amp;
-
-                    // Deterministic per-splat hash (identical across all 6 quad vertices via idx).
-                    float spN = splatHash(float2((float)(idx & 4095u) * 0.137, fastTick));
-
-                    // Subtle millimetre-scale world hitch keeps VR stereo completely comfortable.
-                    float cellAmp = lerp(0.0035, 0.011, burst) * amp;
-                    wpos.x += cellLag * cellDirX * cellAmp;
-                    wpos.z += cellLag * cellDirZ * cellAmp;
-                    wpos.y += cellLag * floor(cellDirY * 3.0) * (cellAmp * 0.25);
-
-                    float tearWeight = tornBand * max(lerp(0.22, 0.68, burst), ribbonMask) * amp;
-                    ndcTear = sliceDir * lerp(0.004, 0.014, burst) * tearWeight
-                            + (spN - 0.5) * 0.0012 * sweepBand * step(0.88, spN);
-
-                    // Gentle horizontal scan-streak on slipping slices / lagging cells.
-                    float stretchX = 1.0 + tearWeight * lerp(0.06, 0.16, burst) + cellLag * lerp(0.03, 0.08, burst) * amp;
-                    float squashY  = 1.0 - tearWeight * lerp(0.02, 0.06, burst);
-                    axis1.x *= stretchX; axis2.x *= stretchX;
-                    axis1.y *= squashY;  axis2.y *= squashY;
-
-                    // Soft opacity shimmer rather than harsh dark gaps.
-                    float dropFlicker = saturate(cellLag + tornBand * max(burst, ribbonMask)) * step(0.72, spN);
-                    float alpha = 1.0 - dropFlicker * lerp(0.06, 0.14, burst) * amp;
-
-                    // Soft ambient signal tint only on affected splats; untouched splats leave glow = 0.
-                    float glitchEnergy = saturate(tearWeight * 0.26 + cellLag * lerp(0.08, 0.20, burst) * amp + sweepBand * 0.05);
-                    float scan = 0.5 + 0.5 * sin(wpos.y * 78.0 - _FxTime * 11.0);
-                    float scanMod = lerp(1.0, 0.93 + 0.14 * scan, saturate(tearWeight * 0.65 + sweepBand * 0.35));
-                    float variant = cellN > 0.97 ? 0.68 : 0.25;
-
-                    fxOut = float4(alpha, glitchEnergy, variant, scanMod);
+                    ndcTear = p.misc.z;
+                    fxOut = p.spare;
                 }
 
                 // Project with the engine's own matrix: UNITY_MATRIX_VP is the pair Unity late-latches

@@ -31,6 +31,11 @@ namespace PinchDrop.Quest
         public event Action ClearRequested;
         public event Action<string> SceneSelected;
 
+        public bool IsDragging => _dragging;
+        public bool IsPulling => _pulling;
+        public bool IsBusy => _dragging || _pulling;
+        public bool ExternalInputLock { get; set; }
+
         struct Meta
         {
             public string Splats, Size, Date, SizeLabel;
@@ -1542,6 +1547,14 @@ namespace PinchDrop.Quest
         void HandlePinch()
         {
             if (_hands == null) return;
+            if (ExternalInputLock)
+            {
+                _pinched = false;
+                _touchLost = 0f;
+                _rightPinched = false;
+                _leftPinchHeld = false;
+                return;
+            }
             _nearest = NearestHand(out _nearestSide);
 
             var left = _hands.Sample(Handedness.Left);
@@ -2475,7 +2488,9 @@ namespace PinchDrop.Quest
         /// from controllers or keyboard shortcuts.</summary>
         public void SetLiveScene(string id)
         {
-            _live = string.IsNullOrEmpty(id) ? null : id;
+            string next = string.IsNullOrEmpty(id) ? null : id;
+            if (_live == next) return;
+            _live = next;
             if (!string.IsNullOrEmpty(_live))
             {
                 for (int i = 0; i < _scenes.Count; i++)
